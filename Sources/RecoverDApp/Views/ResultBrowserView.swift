@@ -2,230 +2,332 @@ import SwiftUI
 import RecoverDCore
 import RecoverDEngine
 
-/// In-memory result browser: metadata + lazy thumbnails, multi-select, and the gateway to the
-/// (only) content-writing path — Export. Double-click a file to open a full preview.
 struct ResultBrowserView: View {
     @Bindable var session: RecoverySessionViewModel
-    let result: ScanResult
-
     @State private var selection: Set<FileID> = []
-    @State private var typeFilter: RecoverableFileType?
-    @State private var sortKey: FileSortKey = .found
-    @State private var presentingExport = false
+    @State private var listing = FileListing()
+    @State private var displayed: [RecoverableFile] = []
+    @State private var displayedListing: FileListing?
+    @State private var updating = false
+    @State private var revision = 0
+    @State private var export: ExportSelection?
+    @State private var preparingExport = false
 
-    private var filteredFiles: [RecoverableFile] {
-        result.files.filter { typeFilter == nil || $0.fileType == typeFilter }
+    private struct ExportSelection: Identifiable {
+        let id = UUID()
+        let files: [RecoverableFile]
+        let hiddenCount: Int
     }
 
-    /// `filteredFiles` in the chosen order. Default keeps discovery order.
-    private var sortedFiles: [RecoverableFile] {
-        switch sortKey {
-        case .found: return filteredFiles
-        case .largest: return filteredFiles.sorted { $0.size > $1.size }
-        case .smallest: return filteredFiles.sorted { $0.size < $1.size }
-        case .name:
-            return filteredFiles.sorted {
-                $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
-            }
-        case .type: return filteredFiles.sorted { $0.fileType.displayName < $1.fileType.displayName }
-        }
+    private struct Request: Equatable {
+        let listing: FileListing
+        let revision: Int
     }
 
-    private var selectedFiles: [RecoverableFile] {
-        result.files.filter { selection.contains($0.id) }
-    }
-
-    private var allFilteredSelected: Bool {
-        !filteredFiles.isEmpty && filteredFiles.allSatisfy { selection.contains($0.id) }
-    }
+    private var files: [RecoverableFile] { session.result?.files ?? [] }
 
     var body: some View {
         VStack(spacing: 0) {
-            filterBar
+            ScanProgressView(session: session)
             Divider()
-            List {
-                ForEach(sortedFiles) { file in
-                    rowView(file)
+            if files.isEmpty {
+                emptyScan
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                filterBar
+                Divider()
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(displayed) { file in
+                            ResultRow(file: file, session: session, selected: binding(for: file.id))
+                                .overlay(alignment: .bottom) { Divider().opacity(0.55) }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .background(.background)
+                .id(displayedListing)
+                .overlay {
+                    if displayed.isEmpty {
+                        if updating {
+                            ProgressView()
+                        } else {
+                            ContentUnavailableView {
+                                Label("No matching files", systemImage: "magnifyingglass")
+                            } description: {
+                                Text("Try a different name or include more file types.")
+                            } actions: {
+                                Button("Reset Filters") { resetFilters() }
+                            }
+                        }
+                    }
                 }
             }
             Divider()
             bottomBar
         }
-        .sheet(isPresented: $presentingExport) {
-            ExportView(session: session, files: selectedFiles)
+        .onChange(of: session.result?.count) { _, _ in
+            if !updating { revision += 1 }
+        }
+        .onChange(of: session.isScanning) { _, _ in revision += 1 }
+        .task(id: Request(listing: listing, revision: revision)) {
+            await updateListing()
+        }
+        .sheet(item: $export) { selection in
+            ExportView(session: session, files: selection.files, hiddenCount: selection.hiddenCount)
         }
         .sheet(item: $session.previewFile) { file in
-            if let reader = session.contentReader(for: file) {
-                PreviewView(file: file, contentReader: reader)
-            } else {
-                Text("No source loaded").padding()
-            }
+            FilePreview(session: session, file: file)
+        }
+        .sheet(item: $session.repairFile, onDismiss: { session.discardRepair() }) { file in
+            RepairView(session: session, file: file)
         }
     }
 
-    /// A result row with an explicit selection checkbox and preview button. We drive selection
-    /// ourselves rather than relying on `List(selection:)`, whose single-click selection is
-    /// swallowed by the row's tap gesture on macOS.
-    @ViewBuilder
-    private func rowView(_ file: RecoverableFile) -> some View {
-        let isSelected = selection.contains(file.id)
-        HStack(spacing: 12) {
-            Button {
-                if isSelected { selection.remove(file.id) } else { selection.insert(file.id) }
-            } label: {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                    .font(.system(size: 18))
+    private func updateListing() async {
+        updating = true
+        defer { if !Task.isCancelled { updating = false } }
+        let request = listing
+        do {
+            if !request.search.isEmpty && request.search != displayedListing?.search {
+                try await Task.sleep(for: .milliseconds(150))
             }
-            .buttonStyle(.plain)
-            .help("Select this file for recovery")
-
-            ResultRow(file: file, session: session)
-
-            Button {
-                session.openPreview(for: file)
-            } label: {
-                Image(systemName: "eye").foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("Preview this file (photo, video, PDF, text)")
+            var count: Int
+            repeat {
+                let snapshot = files
+                count = snapshot.count
+                let matches = try await request.results(in: snapshot)
+                try Task.checkCancellation()
+                if request != displayedListing {
+                    displayedListing = request
+                }
+                displayed = matches
+            } while count != files.count
+        } catch is CancellationError {
+            return
+        } catch {
+            session.lastError = error.localizedDescription
         }
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2) { session.openPreview(for: file) }
+    }
+
+    private func resetFilters() {
+        listing.search = ""
+        listing.types = []
+        listing.hideLive = false
+    }
+
+    private func binding(for id: FileID) -> Binding<Bool> {
+        Binding(get: { selection.contains(id) }, set: { checked in
+            if checked { selection.insert(id) } else { selection.remove(id) }
+        })
+    }
+
+    @ViewBuilder
+    private var emptyScan: some View {
+        if session.isScanning {
+            ContentUnavailableView("Looking for files", systemImage: "doc.text.magnifyingglass",
+                                   description: Text("You can preview and recover files as they appear."))
+        } else {
+            ContentUnavailableView {
+                Label("No files found", systemImage: "tray")
+            } description: {
+                if session.phase == .complete && session.scanMode == .quick {
+                    Text("Try Deep Scan to search for file signatures even when the file system is damaged.")
+                } else {
+                    Text("Choose New Scan to check another source or change scan settings.")
+                }
+            } actions: {
+                if session.phase == .complete && session.scanMode == .quick {
+                    Button("Set Up Deep Scan") {
+                        session.scanMode = .deep
+                        Task { await session.clear() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
     }
 
     private var filterBar: some View {
-        HStack {
-            Picker("Type", selection: $typeFilter) {
-                Text("All").tag(RecoverableFileType?.none)
-                ForEach(RecoverableFileType.allCases, id: \.self) { type in
-                    Text(type.displayName).tag(RecoverableFileType?.some(type))
+        VStack(spacing: 12) {
+            HStack(spacing: 14) {
+                FileSearchField(text: $listing.search)
+                Picker("Sort", selection: $listing.sort) {
+                    ForEach(FileSortKey.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
+                .fixedSize()
+                Button("Reset Filters") { resetFilters() }
+                    .buttonStyle(.link)
+                    .disabled(!listing.isFiltered)
             }
-            .pickerStyle(.menu)
-            .frame(width: 200)
-            .help("Filter recovered files by type (images, videos, documents, etc.)")
-
-            Picker("Sort", selection: $sortKey) {
-                ForEach(FileSortKey.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.menu)
-            .fixedSize()
-            .help("Sort the recovered files by size, name, or type")
-
-            Spacer()
-            Text("\(filteredFiles.count) shown · \(result.count) total · \(selection.count) selected")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            FileTypeFilterBar(enabled: $listing.types, hideLive: $listing.hideLive)
         }
-        .padding(.horizontal)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 22)
+        .padding(.vertical, 14)
+    }
+
+    private nonisolated static func prepareExport(_ selection: Set<FileID>, files: [RecoverableFile],
+                                                  displayed: [RecoverableFile]) async -> ExportSelection {
+        let selected = files.filter { selection.contains($0.id) }
+        let visibleCount = displayed.count { selection.contains($0.id) }
+        return ExportSelection(files: selected, hiddenCount: max(0, selected.count - visibleCount))
     }
 
     private var bottomBar: some View {
-        HStack {
-            Label("\(selection.count) selected", systemImage: "checkmark.circle")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .help("Number of files you've selected for recovery")
-
-            Button(allFilteredSelected ? "Deselect All" : "Select All") {
-                if allFilteredSelected {
-                    filteredFiles.forEach { selection.remove($0.id) }
-                } else {
-                    selection.formUnion(filteredFiles.map(\.id))
+        HStack(spacing: 14) {
+            if !files.isEmpty {
+                if updating && displayedListing != listing {
+                    ProgressView().controlSize(.small)
+                }
+                Text(displayed.count == 1 ? "1 match" : "\(displayed.count) matches").monospacedDigit()
+                Button("Select All Matches") { selection.formUnion(displayed.lazy.map(\.id)) }
+                    .disabled(displayed.isEmpty || listing != displayedListing)
+                if !selection.isEmpty {
+                    Button("Clear Selection") { selection.removeAll() }
+                        .buttonStyle(.link)
                 }
             }
-            .buttonStyle(.link)
-            .disabled(filteredFiles.isEmpty)
-            .help("Select or deselect every file currently shown")
-
             Spacer()
-            Button("Recover Selected…") {
-                presentingExport = true
+            if selection.isEmpty {
+                Label("In memory only", systemImage: "lock.shield")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("\(selection.count) selected").monospacedDigit()
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(selection.isEmpty)
-            .help("Choose a destination folder and write the selected files to your Mac — this is the only action that writes recovered content to disk")
+            if !files.isEmpty {
+                Button("Recover Selected…") {
+                    preparingExport = true
+                    Task {
+                        export = await Self.prepareExport(selection, files: files, displayed: displayed)
+                        preparingExport = false
+                    }
+                }
+                .controlSize(.large)
+                .buttonStyle(.borderedProminent)
+                .disabled(selection.isEmpty || preparingExport || listing != displayedListing)
+                .help("Recover all selected files, including those hidden by filters")
+            }
         }
-        .padding()
+        .padding(.horizontal, 22)
+        .padding(.vertical, 13)
+        .background(.bar)
+    }
+}
+
+private struct FilePreview: View {
+    let session: RecoverySessionViewModel
+    let file: RecoverableFile
+    @State private var reader: FileContentReader?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let reader {
+                PreviewView(file: file, contentReader: reader)
+            } else if failed {
+                VStack {
+                    Text("The source is no longer available.")
+                    Button("Close") { session.closePreview() }.keyboardShortcut(.cancelAction)
+                }
+            } else {
+                ProgressView("Opening file…")
+                    .task {
+                        do { reader = try await session.contentReader(for: file) }
+                        catch { failed = true }
+                    }
+            }
+        }
+        .frame(minWidth: 600, minHeight: 400)
     }
 }
 
 private struct ResultRow: View {
     let file: RecoverableFile
     let session: RecoverySessionViewModel
+    @Binding var selected: Bool
+    @State private var thumbnail: NSImage?
 
     var body: some View {
-        HStack(spacing: 12) {
-            thumbnailView
-            VStack(alignment: .leading, spacing: 2) {
-                Text(file.displayName).font(.body)
-                HStack(spacing: 8) {
-                    Text(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file))
-                    Text(file.fileType.displayName)
-                    statusBadge
-                    if file.isCarved, let match = file.signatureMatch {
-                        Label(match, systemImage: "wand.and.stars")
+        HStack(spacing: 14) {
+            Toggle("Select \(file.displayName)", isOn: $selected)
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+            HStack(spacing: 12) {
+                thumbnailView
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(file.displayName).fontWeight(.medium)
+                        .lineLimit(1).truncationMode(.middle)
+                    HStack(spacing: 8) {
+                        Text(file.signatureMatch ?? file.fileType.displayName)
+                        if file.isLowConfidence {
+                            Label("May be incomplete", systemImage: "exclamationmark.triangle")
+                                .labelStyle(.titleAndIcon)
+                                .foregroundStyle(.orange)
+                        }
                     }
-                    if file.isLowConfidence {
-                        Label("low confidence", systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.orange)
-                            .help("No index/end marker found — likely a fragment or false positive. It may not open.")
-                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                Spacer()
+                statusBadge.frame(width: 104, alignment: .leading)
+                Text(file.size.formatted(.byteCount(style: .file)))
+                    .monospacedDigit()
+                    .frame(width: 94, alignment: .trailing)
             }
-            Spacer()
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { session.openPreview(for: file) }
+            .onTapGesture { selected.toggle() }
+            .help(file.originalPath ?? file.displayName)
+            .accessibilityAction(named: "Preview") { session.openPreview(for: file) }
+
+            Group {
+                if file.isRepairable {
+                    Button("Repair Video", systemImage: "wrench.and.screwdriver") { session.openRepair(for: file) }
+                        .help("Rebuild the video index using a healthy reference clip")
+                } else {
+                    Color.clear
+                }
+            }
+            .frame(width: 24, height: 24)
+            Button("Preview \(file.displayName)", systemImage: "eye") { session.openPreview(for: file) }
+                .help("Preview file")
+                .frame(width: 24, height: 24)
         }
-        .padding(.vertical, 4)
+        .buttonStyle(.borderless)
+        .labelStyle(.iconOnly)
+        .padding(.vertical, 7)
+        .padding(.horizontal, 6)
+        .background(selected ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
     }
 
-    @ViewBuilder
     private var thumbnailView: some View {
-        if let image = session.thumbnail(for: file) {
-            Image(nsImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(width: 48, height: 48)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-        } else if session.thumbnailLoading.contains(file.id) {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(.quaternary)
-                .frame(width: 48, height: 48)
-                .overlay(ProgressView().controlSize(.small))
-        } else {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(.quaternary)
-                .frame(width: 48, height: 48)
-                .overlay(Image(systemName: iconForType(file.fileType)).foregroundStyle(.secondary))
+        ZStack {
+            if let thumbnail {
+                Image(nsImage: thumbnail).resizable().scaledToFill()
+            } else {
+                RoundedRectangle(cornerRadius: 7).fill(.quaternary)
+                Image(systemName: file.fileType.sfSymbolName).foregroundStyle(.secondary).font(.title3)
+            }
         }
+        .frame(width: 40, height: 40)
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .task(id: session.isScanning) {
+            guard !session.isScanning else { return }
+            thumbnail = await session.thumbnail(for: file)
+        }
+        .onDisappear { thumbnail = nil }
     }
 
     private var statusBadge: some View {
-        switch file.allocationStatus {
-        case .live:
-            Label("live", systemImage: "leaf").foregroundStyle(.green)
-        case .deleted:
-            Label("deleted", systemImage: "trash").foregroundStyle(.orange)
-        case .orphaned:
-            Label("carved", systemImage: "wand.and.stars").foregroundStyle(.blue)
+        Group {
+            switch file.allocationStatus {
+            case .live: Label("Existing", systemImage: "doc").foregroundStyle(.secondary)
+            case .deleted: Label("Deleted", systemImage: "trash").foregroundStyle(.orange)
+            case .orphaned: Label("By signature", systemImage: "wand.and.stars").foregroundStyle(.tint)
+            }
         }
-    }
-
-    private func iconForType(_ type: RecoverableFileType) -> String {
-        switch type {
-        case .image: "photo"
-        case .video: "film"
-        case .audio: "waveform"
-        case .document: "doc.richtext"
-        case .archive: "archivebox"
-        case .executable: "app"
-        case .text: "doc.plaintext"
-        case .database: "cylinder.split.1x2"
-        case .other: "doc"
-        case .unknown: "questionmark.folder"
-        }
+        .labelStyle(.titleAndIcon)
+        .font(.callout)
     }
 }

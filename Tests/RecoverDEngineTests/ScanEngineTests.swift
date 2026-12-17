@@ -394,6 +394,150 @@ struct ScanEngineTests {
 
         #expect(try #require(files.first { $0.byteOffset == Int64(withMoov) }).isLowConfidence == false)
         #expect(try #require(files.first { $0.byteOffset == Int64(noMoov) }).isLowConfidence == true)
+        let moovless = try #require(files.first { $0.byteOffset == Int64(noMoov) })
+        #expect(moovless.repairHint == .mp4MissingMoov)
+        #expect(moovless.isRepairable)
+        #expect(try #require(files.first { $0.byteOffset == Int64(withMoov) }).repairHint == nil)
+        await engine.clear()
+    }
+
+    @Test("Parser-recovered MP4s without a moov get the repair hint")
+    func verifyISOIndexFlagsDeletedMoovless() async throws {
+        let size = 200_000
+        var bytes = [UInt8](repeating: 0, count: size)
+        func be32(_ o: Int, _ v: UInt32) {
+            bytes[o] = UInt8(v >> 24); bytes[o + 1] = UInt8((v >> 16) & 0xFF)
+            bytes[o + 2] = UInt8((v >> 8) & 0xFF); bytes[o + 3] = UInt8(v & 0xFF)
+        }
+        func ascii(_ o: Int, _ s: String) {
+            bytes.replaceSubrange(o..<o + s.utf8.count, with: Array(s.utf8))
+        }
+
+        // A deleted entry whose tail (the moov) never survived: ftyp(24) + mdat(108).
+        let moovlessAt = 40_000
+        be32(moovlessAt, 24);       ascii(moovlessAt + 4, "ftyp"); ascii(moovlessAt + 8, "isom")
+        be32(moovlessAt + 24, 108); ascii(moovlessAt + 28, "mdat")
+
+        let file = RecoverableFile(
+            id: FileID("fat:900:_WK.MP4"),
+            displayName: "_WK.MP4",
+            originalPath: "_WK.MP4",
+            fileType: .video,
+            size: 132,
+            byteOffset: Int64(moovlessAt),
+            allocationStatus: .deleted,
+            sourceDeviceID: DeviceID("t"),
+            confidence: 0.5
+        )
+
+        let engine = ScanEngine()
+        let verified = await engine.verifyISOIndexState([file], reader: InMemoryBlockReader(bytes))
+        let flagged = try #require(verified.first)
+        #expect(flagged.repairHint == .mp4MissingMoov)
+        #expect(flagged.isRepairable)
+        #expect(flagged.confidence == 0.4)
+        #expect(flagged.isLowConfidence)
+        #expect(flagged.allocationStatus == .deleted)
+        await engine.clear()
+    }
+
+    @Test("Parser-recovered MP4s are left alone when moov exists, bytes aren't ISO, or content is fragmented")
+    func verifyISOIndexLeavesHealthyAlone() async throws {
+        let size = 200_000
+        var bytes = [UInt8](repeating: 0, count: size)
+        func be32(_ o: Int, _ v: UInt32) {
+            bytes[o] = UInt8(v >> 24); bytes[o + 1] = UInt8((v >> 16) & 0xFF)
+            bytes[o + 2] = UInt8((v >> 8) & 0xFF); bytes[o + 3] = UInt8(v & 0xFF)
+        }
+        func ascii(_ o: Int, _ s: String) {
+            bytes.replaceSubrange(o..<o + s.utf8.count, with: Array(s.utf8))
+        }
+
+        // Intact layout: ftyp(24) + moov(40) + mdat(100).
+        let intactAt = 60_000
+        be32(intactAt, 24);       ascii(intactAt + 4, "ftyp"); ascii(intactAt + 8, "isom")
+        be32(intactAt + 24, 40);  ascii(intactAt + 28, "moov")
+        be32(intactAt + 64, 100); ascii(intactAt + 68, "mdat")
+
+        // Not ISO bytes under an MP4 name: a RIFF header.
+        let riffAt = 80_000
+        ascii(riffAt, "RIFF"); ascii(riffAt + 4, "WAVE")
+
+        // Moov-less region for the fragmentation case.
+        let moovlessAt = 40_000
+        be32(moovlessAt, 24);       ascii(moovlessAt + 4, "ftyp"); ascii(moovlessAt + 8, "isom")
+        be32(moovlessAt + 24, 108); ascii(moovlessAt + 28, "mdat")
+
+        func entry(_ name: String, at offset: Int64, length: Int64,
+                   extents: [ByteRange]? = nil) -> RecoverableFile {
+            RecoverableFile(
+                id: FileID("fat:\(offset):\(name)"),
+                displayName: name,
+                originalPath: name,
+                fileType: .video,
+                size: length,
+                byteOffset: offset,
+                allocationStatus: .deleted,
+                sourceDeviceID: DeviceID("t"),
+                confidence: 0.5,
+                extents: extents
+            )
+        }
+
+        let files = [
+            entry("INTACT.MP4", at: Int64(intactAt), length: 164),
+            entry("clip.mp4", at: Int64(riffAt), length: 100),
+            entry("FRAG.MP4", at: Int64(moovlessAt), length: 132,
+                  extents: [ByteRange(offset: Int64(moovlessAt), length: 66),
+                           ByteRange(offset: Int64(moovlessAt) + 66, length: 40),
+                           ByteRange(offset: Int64(moovlessAt) + 200, length: 26)])
+        ]
+
+        let engine = ScanEngine()
+        let verified = await engine.verifyISOIndexState(files, reader: InMemoryBlockReader(bytes))
+        #expect(verified.count == 3)
+        for file in verified {
+            #expect(file.repairHint == nil, "\(file.displayName) should not be flagged")
+            #expect(file.confidence == 0.5)
+            #expect(!file.isLowConfidence)
+        }
+        await engine.clear()
+    }
+
+    @Test("Carved MP4s take the name of their deleted directory entry by size match")
+    func joinCarvedWithDeletedEntries() async throws {
+        func deletedEntry(_ name: String, size: Int64, hint: RepairHint? = nil) -> RecoverableFile {
+            RecoverableFile(id: FileID("fat:65536:\(name)"), displayName: name,
+                            originalPath: name, fileType: .video, size: size, byteOffset: 999_999,
+                            allocationStatus: .deleted, sourceDeviceID: DeviceID("t"),
+                            confidence: 0.3, repairHint: hint)
+        }
+        func carvedEntry(_ name: String, size: Int64, type: RecoverableFileType,
+                        hint: RepairHint? = nil) -> RecoverableFile {
+            RecoverableFile(id: FileID("carved:\(name)"), displayName: name,
+                            fileType: type, size: size, byteOffset: 5000,
+                            allocationStatus: .orphaned, sourceDeviceID: DeviceID("t"),
+                            confidence: 0.4, signatureMatch: "MP4 video", repairHint: hint)
+        }
+
+        let files = [
+            deletedEntry("_WK.MP4", size: 132),
+            carvedEntry("recovered_5000.mp4", size: 132, type: .video, hint: .mp4MissingMoov),
+            carvedEntry("recovered_9000.jpg", size: 132, type: .image),
+            deletedEntry("GONE.MP4", size: 132, hint: .mp4MissingMoov),
+            carvedEntry("recovered_7000.mp4", size: 132, type: .video, hint: .mp4MissingMoov),
+            carvedEntry("recovered_8000.mp4", size: 9_000, type: .video),
+        ]
+
+        let engine = ScanEngine()
+        let joined = engine.joinCarvedVideosWithDeletedEntries(files)
+
+        #expect(try #require(joined.first { $0.id.rawValue == "carved:recovered_5000.mp4" }).displayName == "_WK.MP4")
+        // A carved image never joins; a deleted entry that already has a repair hint is not
+        // a join target; a size mismatch joins nothing.
+        #expect(try #require(joined.first { $0.id.rawValue == "carved:recovered_9000.jpg" }).displayName == "recovered_9000.jpg")
+        #expect(try #require(joined.first { $0.id.rawValue == "carved:recovered_7000.mp4" }).displayName == "recovered_7000.mp4")
+        #expect(try #require(joined.first { $0.id.rawValue == "carved:recovered_8000.mp4" }).displayName == "recovered_8000.mp4")
         await engine.clear()
     }
 

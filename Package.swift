@@ -35,6 +35,11 @@ let package = Package(
             swiftSettings: executableSwiftSettings
         ),
         .testTarget(
+            name: "RecoverDAppTests",
+            dependencies: ["RecoverDApp", "RecoverDEngine", "RecoverDCore"],
+            swiftSettings: librarySwiftSettings
+        ),
+        .testTarget(
             name: "RecoverDCoreTests",
             dependencies: ["RecoverDCore"],
             swiftSettings: librarySwiftSettings

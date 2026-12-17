@@ -57,8 +57,18 @@ public struct ExportManager: Sendable {
         return written
     }
 
+    /// Writes one already-assembled in-memory payload (e.g. a repaired clip) to a user-chosen
+    /// file path. Same rule as `export(files:)`: this is a content-writing path, invoked only
+    /// by explicit user action. The caller owns the `SecureData` lifecycle (wiping it).
+    public func export(data: SecureData, to url: URL) async throws {
+        try Task.checkCancellation()
+        try data.withUnsafeBytes { buf in
+            try Data(buf).write(to: url, options: [.atomic])
+        }
+    }
+
     private func uniqueURL(in directory: URL, for file: RecoverableFile) -> URL {
-        let baseName = file.displayName
+        let baseName = (file.displayName as NSString).lastPathComponent
         let proposed = directory.appendingPathComponent(baseName)
         if FileManager.default.fileExists(atPath: proposed.path) {
             let ext = (baseName as NSString).pathExtension

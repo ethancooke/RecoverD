@@ -6,7 +6,7 @@ import RecoverDEngine
 /// renders it into an `NSImage`, and wipes the source `SecureData` immediately after.
 struct PhotoPreviewView: View {
     let contentReader: FileContentReader
-    @State private var image: NSImage?
+    @State private var image: CGImage?
     @State private var isLoading = true
     @State private var loadError: String?
     @State private var zoom: CGFloat = 1.0
@@ -16,14 +16,19 @@ struct PhotoPreviewView: View {
     var body: some View {
         ZStack {
             if let image {
-                ScrollView([.horizontal, .vertical], showsIndicators: true) {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .scaleEffect(zoom)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                GeometryReader { geometry in
+                    let width = CGFloat(image.width)
+                    let height = CGFloat(image.height)
+                    let scale = min(geometry.size.width / width, geometry.size.height / height, 1) * zoom
+                    ScrollView([.horizontal, .vertical]) {
+                        Image(decorative: image, scale: 1)
+                            .resizable()
+                            .frame(width: width * scale, height: height * scale)
+                            .frame(minWidth: geometry.size.width, minHeight: geometry.size.height)
+                    }
+                    .defaultScrollAnchor(.center)
+                    .overlay(alignment: .bottomTrailing) { zoomControls }
                 }
-                .overlay(alignment: .bottomTrailing) { zoomControls }
             } else if isLoading {
                 loadingView
             } else if let loadError {
@@ -37,20 +42,13 @@ struct PhotoPreviewView: View {
         isLoading = true
         loadError = nil
         do {
-            let content = try await contentReader.readAll(maxLength: maxPreviewBytes)
-            let byteCount = content.count
-            defer { content.wipe() }
-            let img = content.withUnsafeBytes { buf in NSImage(data: Data(buf)) }
-            if let img {
-                self.image = img
-                self.isLoading = false
-            } else {
-                self.loadError = "Could not decode image (\(byteCount) bytes read). The file may be corrupted or an unsupported format."
-                self.isLoading = false
-            }
+            let decoded = try await contentReader.decodeImage(maxBytes: maxPreviewBytes, pixels: 4096)
+            try Task.checkCancellation()
+            image = decoded
+            isLoading = false
         } catch {
-            self.loadError = "Failed to read file: \(error.localizedDescription)"
-            self.isLoading = false
+            loadError = "This image couldn’t be previewed. It may be incomplete or in an unsupported format."
+            isLoading = false
         }
     }
 
@@ -80,6 +78,7 @@ struct PhotoPreviewView: View {
             Button { withAnimation { zoom = max(0.25, zoom - 0.25) } } label: {
                 Image(systemName: "minus.magnifyingglass")
             }
+            .disabled(zoom <= 0.25)
             .help("Zoom out")
             Text("\(Int(zoom * 100))%")
                 .font(.caption)
@@ -88,11 +87,12 @@ struct PhotoPreviewView: View {
             Button { withAnimation { zoom = min(4.0, zoom + 0.25) } } label: {
                 Image(systemName: "plus.magnifyingglass")
             }
+            .disabled(zoom >= 4)
             .help("Zoom in")
             Button { withAnimation { zoom = 1.0 } } label: {
-                Image(systemName: "1.magnifyingglass")
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
             }
-            .help("Reset zoom")
+            .help("Fit to window")
         }
         .padding(8)
         .background(.thinMaterial)

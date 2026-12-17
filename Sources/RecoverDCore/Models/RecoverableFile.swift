@@ -36,6 +36,15 @@ public enum AllocationStatus: String, Sendable, Hashable {
     case orphaned   // recovered purely by carving, no FS metadata
 }
 
+/// Marks a recovered file as a candidate for in-app repair. Set by the engine at carve time
+/// when the container is structurally broken in a way the app knows how to fix.
+public enum RepairHint: String, Sendable, Hashable {
+    /// ISO-BMFF (MP4/MOV) carved without a `moov` atom: the media data is present but the
+    /// index that maps frames to byte offsets was never written (interrupted recording) or
+    /// lost. The index can be rebuilt from a healthy clip recorded with the same settings.
+    case mp4MissingMoov
+}
+
 /// In-memory metadata for a recoverable file.
 ///
 /// SECURITY INVARIANT: this type holds *metadata only*. It never stores file *content* bytes.
@@ -57,6 +66,7 @@ public struct RecoverableFile: Identifiable, Hashable, Sendable {
     public var confidence: Double
     public var signatureMatch: String?
     public var extents: [ByteRange]?
+    public var repairHint: RepairHint?
 
     public init(
         id: FileID,
@@ -72,7 +82,8 @@ public struct RecoverableFile: Identifiable, Hashable, Sendable {
         sourceDeviceID: DeviceID,
         confidence: Double = 0,
         signatureMatch: String? = nil,
-        extents: [ByteRange]? = nil
+        extents: [ByteRange]? = nil,
+        repairHint: RepairHint? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -88,9 +99,13 @@ public struct RecoverableFile: Identifiable, Hashable, Sendable {
         self.confidence = confidence
         self.signatureMatch = signatureMatch
         self.extents = extents
+        self.repairHint = repairHint
     }
 
     public var isCarved: Bool { allocationStatus == .orphaned }
+
+    /// True when the engine knows a specific way to repair this file (see `RepairHint`).
+    public var isRepairable: Bool { repairHint != nil }
 
     /// Flagged uncertain in the UI (e.g. an MP4 carve with no `moov` atom — a fragment or false
     /// positive). The threshold keeps footer-bounded/known-form carves and live files unflagged.

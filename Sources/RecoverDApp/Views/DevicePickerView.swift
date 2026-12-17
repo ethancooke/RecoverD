@@ -1,161 +1,212 @@
 import SwiftUI
 import RecoverDCore
-import RecoverDEngine
 
-/// Device selection + scan-mode choice + "Start Scan". Also surfaces the in-memory guarantee.
-///
-/// Lists all discovered whole disks grouped into "External / Removable" (recovery targets) and
-/// "Internal" (boot disk etc., shown but guarded with a warning). Each row shows the connection
-/// type icon, volume name, hardware identity, capacity, and an expandable partition list.
 struct DevicePickerView: View {
     @Bindable var session: RecoverySessionViewModel
-    @State private var isStarting = false
+    @State private var refreshing = false
 
     private var externalDevices: [DeviceInfo] {
-        session.devices.filter { $0.isLikelyExternalRecoveryTarget }
-    }
-    private var internalDevices: [DeviceInfo] {
-        session.devices.filter { !$0.isLikelyExternalRecoveryTarget }
+        session.devices.filter(\.isLikelyExternalRecoveryTarget)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            deviceList
+            HStack(spacing: 0) {
+                sourcePanel
+                Divider()
+                settingsPanel
+                    .frame(width: 332)
+                    .background(.background.secondary)
+            }
             Divider()
-            configurationPanel
-        }
-    }
-
-    private var deviceList: some View {
-        List(selection: $session.selectedDevice) {
-            Section {
-                if externalDevices.isEmpty {
-                    Text("No external devices found. Connect a USB drive, SD card, or external SSD/HDD — or use Open image… to scan a .dmg/.img file.")
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 4)
-                } else {
-                    ForEach(externalDevices) { device in
-                        DeviceRow(device: device).tag(device)
-                    }
-                }
-            } header: {
-                Label("External / Removable Drives", systemImage: "externaldrive.badge.plus")
-            }
-
-            if !internalDevices.isEmpty {
-                Section {
-                    ForEach(internalDevices) { device in
-                        DeviceRow(device: device, isInternal: true).tag(device)
-                    }
-                } header: {
-                    Label("Internal Drives", systemImage: "internaldrive")
-                } footer: {
-                    Text("Scanning the internal boot disk is not recommended. RecoverD targets external media.")
-                        .font(.caption)
+            HStack(spacing: 12) {
+                Image(systemName: "lock.shield.fill").foregroundStyle(.tint).font(.title2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Read-only scan").font(.headline)
+                    Text("Results stay in memory until you save a copy.")
                         .foregroundStyle(.secondary)
                 }
-            }
-        }
-        .listStyle(.inset)
-    }
-
-    private var configurationPanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 16) {
-                scanModePicker
-                selectedDeviceSummary
                 Spacer()
+                Button("Start Scan") { session.startScan() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!session.canStart)
             }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 16)
+        }
+        .task(id: session.showInternalDevices) {
+            while !Task.isCancelled {
+                await session.refreshDevices()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
 
+    private var sourcePanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
             HStack {
-                if let device = session.selectedDevice, device.isLikelyExternalRecoveryTarget {
-                    Button("Start Scan") {
-                        isStarting = true
-                        Task {
-                            await session.startScanOnSelectedDevice()
-                            isStarting = false
+                Text("Choose a source").font(.title.bold())
+                Spacer()
+                Button("Refresh Drives", systemImage: "arrow.clockwise") {
+                    refreshing = true
+                    Task {
+                        await session.refreshDevices()
+                        refreshing = false
+                    }
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .disabled(refreshing)
+                .symbolEffect(.bounce, value: refreshing)
+                .keyboardShortcut("r")
+                .help("Refresh connected drives")
+            }
+            .padding(24)
+
+            if session.devices.isEmpty && session.imageURL == nil {
+                VStack(spacing: 12) {
+                    Image(systemName: "externaldrive.fill.badge.plus")
+                        .font(.system(size: 48))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.tint)
+                        .padding(.bottom, 4)
+                    Text("Connect a drive").font(.title2.weight(.semibold))
+                    Text("Insert an SD card or connect a USB drive or external SSD. It will appear here automatically.")
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: 295)
+                    Text("or").foregroundStyle(.secondary)
+                    openImageButton
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(selection: $session.selectedID) {
+                    if let url = session.imageURL, let imageID = session.imageID {
+                        Section("Disk image") {
+                            HStack(spacing: 12) {
+                                Image(systemName: "opticaldisc").font(.title)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(url.lastPathComponent).font(.headline)
+                                    Text(url.deletingLastPathComponent().path)
+                                        .font(.callout).foregroundStyle(.secondary)
+                                }
+                                .lineLimit(1).truncationMode(.middle)
+                            }
+                            .padding(.vertical, 6)
+                            .tag(imageID)
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(session.selectedDevice == nil)
-                    .help("Begin scanning the selected external drive. Results stay in memory until you explicitly export.")
-                } else if session.selectedDevice != nil {
-                    Label("Select an external drive to scan", systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                    Spacer()
-                } else {
-                    Label("No device selected", systemImage: "circle.dashed")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-                if isStarting { ProgressView().controlSize(.small) }
-            }
 
-            inMemoryNotice
-        }
-        .padding()
-        .background(.thinMaterial)
-    }
-
-    private var scanModePicker: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Scan mode").font(.caption).foregroundStyle(.secondary)
-            Picker("Scan mode", selection: $session.scanMode) {
-                ForEach(ScanMode.allCases, id: \.self) { mode in
-                    Text(mode.displayName).tag(mode)
-                }
-            }
-            .pickerStyle(.radioGroup)
-            .labelsHidden()
-            .help("Quick Scan: parses the file system for deleted entries (fast). Deep / Carving Scan: also scans raw blocks for file signatures (slow, works on reformatted/corrupted drives).")
-
-            // Carve-scope options (only meaningful for a deep/carving scan).
-            if session.scanMode == .deep {
-                Toggle("Try harder (best-guess formats)", isOn: $session.tryHarderCarve)
-                    .toggleStyle(.checkbox)
-                    .help("Also carve formats we can't size exactly (GIF, ZIP, MP3, FLAC, Ogg, MPEG). Recovery of these is more of a best guess.")
-                Toggle("Include camera RAW", isOn: $session.includeRAWCarve)
-                    .toggleStyle(.checkbox)
-                    .help("Carve TIFF and camera RAW (CR2/CR3/NEF/ARW/ORF/RW2/RAF/X3F). RAW often recovers but may not be usable, and adds a lot of large files.")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var selectedDeviceSummary: some View {
-        if let device = session.selectedDevice {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(device.displayName).font(.callout).lineLimit(1)
-                HStack(spacing: 8) {
-                    Label(device.connection.displayName, systemImage: device.connection.systemImage)
-                    if let bus = device.busProtocol {
-                        Text("· \(bus)")
+                    if !externalDevices.isEmpty {
+                        Section("External drives") {
+                            ForEach(externalDevices) { device in
+                                DeviceRow(device: device).tag(device.id)
+                            }
+                        }
                     }
-                    Text("· /dev/r\(device.bsdName)")
+                    if session.showInternalDevices {
+                        Section("Internal drives · Information only") {
+                            ForEach(session.devices.filter { !$0.isLikelyExternalRecoveryTarget }) { device in
+                                DeviceRow(device: device, isInternal: true)
+                                    .selectionDisabled()
+                            }
+                        }
+                    }
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .listStyle(.inset)
+                .scrollContentBackground(.hidden)
+                .padding(.horizontal, 12)
             }
-        } else {
-            EmptyView()
+            HStack {
+                Toggle("Show internal drives", isOn: $session.showInternalDevices)
+                    .help("Internal drives are listed for inspection only.")
+                Spacer()
+                if !session.devices.isEmpty || session.imageURL != nil {
+                    openImageButton
+                }
+            }
+            .padding(20)
+        }
+        .background(.background)
+    }
+
+    private var openImageButton: some View {
+        Button("Open Disk Image…", systemImage: "opticaldisc") {
+            let panel = NSOpenPanel()
+            panel.title = "Choose a disk image or raw file"
+            panel.allowsMultipleSelection = false
+            panel.canChooseDirectories = false
+            panel.canChooseFiles = true
+            if panel.runModal() == .OK, let url = panel.url {
+                session.chooseImage(url)
+            }
+        }
+        .keyboardShortcut("o")
+        .help("Choose a .dmg, .img or raw disk image to scan")
+    }
+
+    private var settingsPanel: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Scan mode").font(.title2.bold())
+                modeButton(.quick, symbol: "bolt.fill",
+                           detail: "Look for deleted entries on FAT, exFAT and NTFS volumes. A fast first step.")
+                modeButton(.deep, symbol: "magnifyingglass",
+                           detail: "Also search for file signatures. Takes longer, but can find files after formatting or corruption.")
+
+                if session.scanMode == .deep {
+                    Toggle("Include camera RAW", isOn: $session.includeRAWCarve)
+                        .help("Look for TIFF and camera RAW files. These can be large and may be incomplete.")
+                    Toggle("Include uncertain matches", isOn: $session.tryHarderCarve)
+                        .help("Try formats such as ZIP, GIF and MP3 whose exact size can be hard to recover.")
+                }
+
+                if let device = session.selectedDevice {
+                    Divider()
+                    Label("macOS may ask for administrator access to read deleted files.", systemImage: "key")
+                        .foregroundStyle(.secondary)
+                    if session.scanMode == .quick, let fs = device.filesystemLabel, ["APFS", "HFS+"].contains(fs) {
+                        Label("Choose Deep Scan to look for deleted files on \(fs).", systemImage: "info.circle")
+                    }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(24)
         }
     }
 
-    private var inMemoryNotice: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "lock.shield")
-                .foregroundStyle(.green)
-            Text("Results stay in memory until you explicitly export. Nothing from the source is written to your Mac during scanning or previewing.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+    private func modeButton(_ mode: ScanMode, symbol: String, detail: String) -> some View {
+        let selected = session.scanMode == mode
+        return Button {
+            session.scanMode = mode
+        } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Image(systemName: symbol).foregroundStyle(.tint)
+                    Text(mode == .quick ? "Quick Scan" : "Deep Scan").font(.headline)
+                    Spacer()
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selected ? Color.accentColor : .secondary)
+                }
+                Text(detail).foregroundStyle(.secondary).lineSpacing(2)
+            }
+            .multilineTextAlignment(.leading)
+            .padding(14)
+            .background(.background, in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(selected ? Color.accentColor : .secondary.opacity(0.25), lineWidth: selected ? 2 : 1)
+            }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
-/// A rich device row: connection-type icon, display name, volume name, BSD node, capacity bar,
-/// and an expandable list of partitions.
 private struct DeviceRow: View {
     let device: DeviceInfo
     var isInternal: Bool = false
@@ -175,7 +226,8 @@ private struct DeviceRow: View {
                         .lineLimit(1)
 
                     HStack(spacing: 8) {
-                        Text("/dev/r\(device.bsdName)")
+                        Text(device.connection.displayName)
+                        Text("· /dev/r\(device.bsdName)")
                         if let vol = device.volumeName, !vol.isEmpty {
                             Text("· \(vol)")
                         }

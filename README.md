@@ -16,7 +16,7 @@ results strictly in memory** until you explicitly export selected files to your 
 being executed or persisted on the host.
 
 <p align="center">
-  <img src="screenshot.png" alt="RecoverD performing a deep carving scan — files found so far, with all results held in memory and nothing written to disk" width="720">
+  <img src="screenshot.png" alt="RecoverD in dark mode during a Deep Scan, with search and file type filters above sample results marked Deleted, Existing, or By signature." width="720">
 </p>
 
 ---

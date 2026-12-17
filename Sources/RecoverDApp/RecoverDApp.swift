@@ -10,6 +10,7 @@ struct RecoverDApp: App {
             ContentView()
                 .frame(minWidth: 820, minHeight: 520)
         }
+        .defaultSize(width: 960, height: 620)
         .windowResizability(.contentMinSize)
     }
 }

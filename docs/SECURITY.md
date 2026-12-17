@@ -27,7 +27,12 @@ reformatted drives). We assume:
 3. **Export** — the user multi-selects files and picks a destination folder. *Only then* does
    `ExportManager` read content from the source and write it to disk. Each file's transient
    `SecureData` is wiped right after it is written.
-4. **Clear / Quit** — all in-memory metadata, thumbnails, and any transient `SecureData` are
+4. **Repair (in RAM)** — a carved MP4 whose `moov` index is missing can be repaired: the engine
+   reassembles a playable clip in RAM (`MP4Repairer` → `SecureData`), borrowing codec parameters
+   from a user-chosen healthy reference clip. The repaired bytes live in the view model as
+   `SecureData` and are wiped when the sheet closes, on clear, and on quit. They reach disk only
+   through `ExportManager.export(data:to:)` when the user saves them.
+5. **Clear / Quit** — all in-memory metadata, thumbnails, and any transient `SecureData` are
    securely wiped (`memset_s` + deallocate).
 
 ## What is in RAM vs. on disk
@@ -38,6 +43,7 @@ reformatted drives). We assume:
 | Thumbnails / previews             | RAM (`NSImage`)    | Never                           |
 | Preview source bytes              | RAM (`SecureData`) | Never (wiped after render)      |
 | Recovered file **contents**       | RAM (`SecureData`) | **Only on explicit Export**     |
+| Repaired clip **contents**        | RAM (`SecureData`) | **Only on explicit Save (Export)** |
 
 The source device is **never imaged or copied** to the host. Raw blocks are read on demand
 through `RawFDReader`/`CachingBlockReader` and held only in RAM; `ExportManager` is the single

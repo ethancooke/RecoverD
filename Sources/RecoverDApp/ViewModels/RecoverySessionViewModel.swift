@@ -36,22 +36,32 @@ final class RecoverySessionViewModel {
     // MARK: Observable UI state
 
     var devices: [DeviceInfo] = []
-    var selectedDevice: DeviceInfo?
+    var selectedID: DeviceID?
+    private(set) var imageURL: URL?
+    var sourceName = ""
+    var preparation: String?
     var scanMode: ScanMode = .quick
     /// Deep-scan carve options chosen before starting (Try harder / include RAW).
     var tryHarderCarve: Bool = false
     var includeRAWCarve: Bool = false
-    var progress: ScanProgress = ScanProgress()
+    var progress = ScanProgress() {
+        didSet {
+            if phase != progress.phase { phase = progress.phase }
+        }
+    }
+    private(set) var phase: ScanPhase = .idle
     var result: ScanResult?
     var lastError: String?
-    var thumbnails: [FileID: NSImage] = [:]
-    var thumbnailLoading: Set<FileID> = []
     var previewFile: RecoverableFile?
-    var exportProgress: ExportProgress?
-    var lastExportedFiles: [URL] = []
+    var repairFile: RecoverableFile?
+    var isRepairing = false
+    var repairProgress: MP4RepairProgress?
+    var repairReport: MP4RepairReport?
+    var repairError: String?
+    private(set) var repairedBytes: SecureData?
+    var repairedSuggestedName: String = ""
     var showInternalDevices: Bool = false
     var scanStrategy: ScanStrategy = .unknown
-    private var lastShowInternal: Bool = false
 
     // MARK: Engine + transient state
 
@@ -60,11 +70,11 @@ final class RecoverySessionViewModel {
     private var rawReader: RawFDReader?
     private var sessionCache: CachingBlockReader?
     private var progressTask: Task<Void, Never>?
-    private var devicePollTask: Task<Void, Never>?
+    private var preparationTask: Task<Void, Never>?
 
     var isScanning: Bool {
-        switch progress.phase {
-        case .discovering, .parsing, .carving, .finalizing: true
+        switch phase {
+        case .discovering, .imaging, .parsing, .carving, .finalizing: true
         default: false
         }
     }
@@ -73,47 +83,44 @@ final class RecoverySessionViewModel {
     /// `ContentView`), so a weak static is enough.
     static weak var shared: RecoverySessionViewModel?
 
-    init() { Self.shared = self }
+    init() {
+        Self.shared = self
+        thumbnails.totalCostLimit = 32 * 1024 * 1024
+    }
 
-    // Cancellation is handled by stopDevicePolling()/clear(); tasks also self-cancel via
-    // Task.isCancelled checks. No deinit body is needed (and @MainActor deinits can't touch
-    // isolated state in Swift 6).
+    var selectedDevice: DeviceInfo? {
+        devices.first { $0.id == selectedID && $0.isLikelyExternalRecoveryTarget }
+    }
 
-    // MARK: Device discovery
+    var imageID: DeviceID? {
+        imageURL.map { DeviceID("image:\($0.path)") }
+    }
 
-    /// Refreshes the device list once. Discovery is read-only (IOKit registry + DiskArbitration
-    /// description) and never opens `/dev/disk*`.
+    func chooseImage(_ url: URL) {
+        imageURL = url
+        selectedID = imageID
+        lastError = nil
+    }
+
+    private var selectedImage: URL? {
+        selectedID == imageID ? imageURL : nil
+    }
+
+    var canStart: Bool {
+        progress.phase == .idle && (selectedDevice != nil || selectedImage != nil)
+    }
+
     func refreshDevices() async {
-        let discovered = showInternalDevices
+        let includeInternal = showInternalDevices
+        let discovered = includeInternal
             ? await DeviceDiscovery.discoverAllDevices()
             : await DeviceDiscovery.discoverExternalDevices()
-        // Always update when the visibility toggle changed since the last refresh, even if the
-        // resulting list happens to be equal (e.g. no internal drives exist).
-        if discovered != devices || lastShowInternal != showInternalDevices {
-            devices = discovered
-            lastShowInternal = showInternalDevices
-            if !devices.contains(where: { $0.id == selectedDevice?.id }) {
-                selectedDevice = devices.first(where: { $0.isLikelyExternalRecoveryTarget }) ?? devices.first
-            }
+        guard !Task.isCancelled, includeInternal == showInternalDevices, progress.phase == .idle,
+              devices != discovered else { return }
+        devices = discovered
+        if selectedImage == nil && selectedDevice == nil {
+            selectedID = devices.first(where: \.isLikelyExternalRecoveryTarget)?.id
         }
-    }
-
-    /// Starts periodic device polling so newly connected drives appear automatically without
-    /// the user clicking Refresh. Stops when the view disappears or a scan starts.
-    func startDevicePolling() {
-        devicePollTask?.cancel()
-        devicePollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                if Task.isCancelled { break }
-                await self?.refreshDevices()
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-            }
-        }
-    }
-
-    func stopDevicePolling() {
-        devicePollTask?.cancel()
-        devicePollTask = nil
     }
 
     /// Returns the best BSD name + size to image. Prefers a partition with a known file system
@@ -136,304 +143,195 @@ final class RecoverySessionViewModel {
         return (device.bsdName, device.totalSize)
     }
 
-    // MARK: Scanning
-
-    /// Scans a real external device by reading its raw partition directly.
-    ///   1. If the volume is mounted, enumerate live files via the filesystem (no privilege)
-    ///      AND read the raw partition for deleted files + carving.
-    ///   2. If not mounted, read the raw partition directly.
-    ///
-    /// Raw reads go through `authopen` (one admin prompt) into wiped `SecureData` — the device is
-    /// never copied to the Mac's storage or fully buffered in memory.
-    func startScanOnSelectedDevice() async {
-        guard let device = selectedDevice else { lastError = "Select a device first."; return }
-
-        // Strategy 1: if a partition with a mount point exists, scan the mounted filesystem
-        if let mountPoint = device.partitions.first(where: { $0.mountPoint != nil })?.mountPoint {
-            await startMountedScan(device: device, mountPoint: mountPoint)
-            return
-        }
-
-        // Strategy 2: read the raw partition (the one carrying a file system, so the parser sees
-        // the FS boot sector rather than the MBR/GPT) directly via an authorized fd.
-        let (bsd, size) = bestPartitionToScan(device)
-        do {
-            let reader = try await openRawReader(bsdName: bsd, size: size, blockSize: device.blockSize)
-            scanStrategy = .authorizedRaw
-            await startScan(device: device, reader: reader)
-        } catch {
-            lastError = "Cannot read \(device.rawPath) directly. \(error.localizedDescription)"
-        }
-    }
-
-    /// Opens an authorized, read-only fd to `/dev/r{bsdName}`, wraps it in a `RawFDReader`, and
-    /// then a session-level `CachingBlockReader`. The cache is shared by the scan and by previews/
-    /// export, so previewing a just-scanned file reuses bytes already read instead of hitting the
-    /// (slow) device again. Closes any previously opened reader first.
-    private func openRawReader(bsdName: String, size: Int64, blockSize: Int) async throws -> any RawBlockReader {
-        await sessionCache?.purge()
-        await rawReader?.close()
-        let fd = try await PrivilegedRawDevice.openReadOnly(rawPath: "/dev/r\(bsdName)")
-        let raw = RawFDReader(fd: fd, totalSize: size, blockSize: blockSize)
-        rawReader = raw
-        let cache = await CachingBlockReader(raw)
-        sessionCache = cache
-        return cache
-    }
-
-    /// Scans a mounted volume: enumerates live files via the filesystem, then reads the raw
-    /// partition (with admin auth) for deleted-file recovery and carving.
-    private func startMountedScan(device: DeviceInfo, mountPoint: URL) async {
-        scanStrategy = .mountedFilesystem
+    func startScan() {
+        guard canStart else { return }
+        let device = selectedDevice
+        let image = selectedImage
         lastError = nil
-        result = nil
-        thumbnails.removeAll()
-        thumbnailLoading.removeAll()
-        thumbnailFailed.removeAll()
-
-        // 1. Scan the mounted filesystem for live files (no privilege needed)
-        let scanner = MountedVolumeScanner(mountPoint: mountPoint, deviceID: device.id)
-        let liveFiles = await scanner.scan()
-
-        // 2. Read the raw partition directly for deleted-file recovery + carving.
-        let partition = device.partitions.first(where: { $0.mountPoint?.path == mountPoint.path })
-        let partitionBSD = partition?.bsdName ?? device.bsdName
-        let partitionSize = partition?.size ?? device.totalSize
-
-        do {
-            let reader = try await openRawReader(
-                bsdName: partitionBSD, size: partitionSize, blockSize: device.blockSize
-            )
-            scanStrategy = .mountedFilesystemWithRaw
-            await startScanWithMergedFiles(device: device, reader: reader, liveFiles: liveFiles)
-        } catch {
-            // Auth declined or the device is unavailable — still show the live files we found.
-            scanStrategy = .mountedFilesystem
-            self.reader = nil
-            let scanResult = ScanResult(
-                deviceID: device.id,
-                mode: scanMode,
-                startedAt: Date(),
-                finishedAt: Date(),
-                files: liveFiles,
-                bytesScanned: device.totalSize,
-                bytesRead: 0,
-                errors: [ScanError(code: "raw", message: error.localizedDescription)]
-            )
-            result = scanResult
-            progress = ScanProgress(totalBytes: device.totalSize, phase: .complete)
-        }
-    }
-
-    /// Starts a raw-device scan, then merges the filesystem-scan live files into the result.
-    private func startScanWithMergedFiles(device: DeviceInfo, reader: any RawBlockReader, liveFiles: [RecoverableFile]) async {
-        self.reader = reader
-        result = nil
-        lastError = nil
-        thumbnails.removeAll()
-        thumbnailLoading.removeAll()
-        thumbnailFailed.removeAll()
-        beginProgressSubscription()
-        await engine.startScan(device: device, mode: scanMode, reader: reader,
-                               options: CarveOptions(tryHarder: tryHarderCarve, includeRAW: includeRAWCarve))
-
-        // After the scan completes, merge in the live files from the filesystem scan
-        // (the engine's snapshot will have deleted/carved files from the raw scan)
-        // We'll append them when the scan finishes in the progress subscription
-        self.pendingLiveFiles = liveFiles
-    }
-
-    private var pendingLiveFiles: [RecoverableFile]?
-
-    /// Scans a user-chosen image file — the no-privilege, test-friendly path.
-    func startScanOnImageFile(_ url: URL) async {
-        do {
-            let r = try await URLBlockReader(url: url)
-            let device = DeviceInfo(
-                id: DeviceID("image:\(url.lastPathComponent)"),
-                displayName: url.lastPathComponent,
-                bsdName: "(image)",
-                devicePath: url.path,
-                rawPath: url.path,
-                totalSize: await r.totalSize,
-                blockSize: await r.blockSize,
-                isRemovable: true,
-                isExternal: true,
-                isWhole: true,
-                detectedFileSystems: [],
-                connection: .imageFile
-            )
-            await startScan(device: device, reader: r)
-        } catch {
-            lastError = "Could not open image: \(error.localizedDescription)"
-        }
-    }
-
-    private func startScan(device: DeviceInfo, reader: any RawBlockReader) async {
-        self.reader = reader
-        result = nil
-        lastError = nil
-        thumbnails.removeAll()
-        beginProgressSubscription()
-        await engine.startScan(device: device, mode: scanMode, reader: reader,
-                               options: CarveOptions(tryHarder: tryHarderCarve, includeRAW: includeRAWCarve))
-    }
-
-    private func beginProgressSubscription() {
-        progressTask?.cancel()
-        let engine = self.engine
-        progressTask = Task { [weak self] in
-            let stream = await engine.subscribeProgress()
-            var lastSnapshotCount = 0
-            for await update in stream {
-                guard let self else { return }
-                self.progress = update
-
-                // Take a snapshot during scanning so the UI can show files found so far.
-                // Only snapshot when the file count changed (avoids excessive actor calls).
-                if update.filesFound != lastSnapshotCount {
-                    lastSnapshotCount = update.filesFound
-                    self.result = await engine.snapshot()
+        sourceName = image?.lastPathComponent ?? device?.displayName ?? ""
+        progress = ScanProgress(phase: .discovering)
+        preparation = "Opening source…"
+        preparationTask = Task {
+            defer {
+                if !Task.isCancelled {
+                    preparation = nil
+                    preparationTask = nil
                 }
-
-                switch update.phase {
-                case .complete, .cancelled, .failed:
-                    self.result = await self.engine.snapshot()
-                    // Merge in pending live files from a mounted-filesystem scan.
-                    // This happens even if the raw scan failed/cancelled — the live files
-                    // from the filesystem scan are still valid.
-                    if let liveFiles = self.pendingLiveFiles {
-                        self.result?.files.insert(contentsOf: liveFiles, at: 0)
-                        self.pendingLiveFiles = nil
-                    }
-                    // If the raw scan failed but we have live files, show them as a success
-                    if update.phase == .failed, let result = self.result, !result.files.isEmpty {
-                        self.progress = ScanProgress(
-                            totalBytes: self.progress.totalBytes,
-                            phase: .complete
-                        )
-                    }
-                default:
-                    break
+            }
+            do {
+                if let image {
+                    let reader = try await URLBlockReader(url: image)
+                    let source = DeviceInfo(
+                        id: DeviceID("image:\(image.lastPathComponent)"), displayName: image.lastPathComponent,
+                        bsdName: "(image)", devicePath: image.path, rawPath: image.path,
+                        totalSize: await reader.totalSize, blockSize: await reader.blockSize,
+                        isRemovable: true, isExternal: true, connection: .imageFile
+                    )
+                    try Task.checkCancellation()
+                    scanStrategy = .imageFile
+                    try await beginScan(device: source, reader: reader)
+                } else if let device {
+                    try await prepareDevice(device)
                 }
+            } catch {
+                guard !Task.isCancelled else { return }
+                lastError = "Couldn’t open \(sourceName). \((error as? RecoverDError)?.localizedDescription ?? error.localizedDescription)"
+                progress = ScanProgress()
             }
         }
     }
 
+    private func prepareDevice(_ device: DeviceInfo) async throws {
+        let mounted = device.partitions.first { $0.mountPoint != nil }
+        var liveFiles: [RecoverableFile] = []
+        if let mountPoint = mounted?.mountPoint {
+            preparation = "Reading files on the mounted volume…"
+            liveFiles = await MountedVolumeScanner(mountPoint: mountPoint, deviceID: device.id).scan()
+        }
+        try Task.checkCancellation()
+        preparation = "Waiting for read access…"
+        let (bsd, size) = mounted.map { ($0.bsdName, $0.size) } ?? bestPartitionToScan(device)
+        let fd: Int32
+        do {
+            fd = try await PrivilegedRawDevice.openReadOnly(rawPath: "/dev/r\(bsd)")
+        } catch {
+            try Task.checkCancellation()
+            guard mounted != nil else { throw error }
+            scanStrategy = .mountedFilesystem
+            lastError = "RecoverD couldn’t read the raw volume. Only existing files are shown. Approve administrator access on a new scan to look for deleted files."
+            result = ScanResult(deviceID: device.id, mode: scanMode, finishedAt: Date(), files: liveFiles)
+            progress = ScanProgress(filesFound: liveFiles.count, phase: .failed)
+            return
+        }
+        let raw = RawFDReader(fd: fd, totalSize: size, blockSize: device.blockSize)
+        let cache = await CachingBlockReader(raw)
+        if Task.isCancelled {
+            await raw.close()
+            return
+        }
+        rawReader = raw
+        sessionCache = cache
+        scanStrategy = mounted == nil ? .authorizedRaw : .mountedFilesystemWithRaw
+        var source = device
+        source.totalSize = size
+        try await beginScan(device: source, reader: cache, liveFiles: liveFiles)
+    }
+
+    private func beginScan(device: DeviceInfo, reader: any RawBlockReader,
+                           liveFiles: [RecoverableFile] = []) async throws {
+        try Task.checkCancellation()
+        self.reader = reader
+        await engine.startScan(device: device, mode: scanMode, reader: reader,
+                               options: CarveOptions(tryHarder: tryHarderCarve, includeRAW: includeRAWCarve))
+        try Task.checkCancellation()
+        let engine = self.engine
+        progressTask = Task { [weak self] in
+            let stream = await engine.subscribeProgress()
+            var lastCount = 0
+            var lastRefresh = ContinuousClock.now
+            var lastSnapshot = lastRefresh
+            for await update in stream {
+                guard let self, !Task.isCancelled else { return }
+                let finished = [.complete, .cancelled, .failed].contains(update.phase)
+                if !finished && self.progress.phase == update.phase && self.progress.isPaused == update.isPaused
+                    && lastRefresh.duration(to: .now) < .milliseconds(150) { continue }
+                lastRefresh = .now
+                let refreshResults = update.filesFound != lastCount &&
+                    (lastCount == 0 || update.isPaused || lastSnapshot.duration(to: .now) >= .milliseconds(400))
+                if finished || refreshResults {
+                    lastSnapshot = .now
+                    let snapshot = await Self.snapshot(engine, appending: finished ? liveFiles : [])
+                    guard !Task.isCancelled else { return }
+                    if finished { self.lastError = snapshot.errors.first?.message }
+                    lastCount = snapshot.count
+                    self.result = snapshot
+                }
+                self.progress = update
+                if finished { return }
+            }
+        }
+    }
+
+    private nonisolated static func snapshot(_ engine: ScanEngine, appending liveFiles: [RecoverableFile]) async -> ScanResult {
+        var result = await engine.snapshot()
+        if !liveFiles.isEmpty { result.files.append(contentsOf: liveFiles) }
+        return result
+    }
+
     func pause() async { await engine.pause() }
     func resume() async { await engine.resume() }
-    func cancel() async { await engine.cancel() }
+    func cancel() async {
+        if let preparationTask {
+            preparationTask.cancel()
+            self.preparationTask = nil
+            preparation = nil
+            progress = ScanProgress(phase: .cancelled)
+        }
+        await engine.cancel()
+    }
 
     func clear() async {
+        preparationTask?.cancel()
+        preparationTask = nil
+        preparation = nil
         progressTask?.cancel()
         progressTask = nil
-        thumbnails.removeAll()
-        thumbnailLoading.removeAll()
-        thumbnailFailed.removeAll()
         previewFile = nil
+        discardRepair()
         result = nil
-        progress = ScanProgress()
         lastError = nil
+        sourceName = ""
+        scanStrategy = .unknown
+        thumbnailGeneration += 1
+        thumbnails.removeAllObjects()
+        thumbnailFailed.removeAll()
         await engine.clear()
         await sessionCache?.purge()
         await rawReader?.close()
         sessionCache = nil
         rawReader = nil
         reader = nil
+        progress = ScanProgress()
     }
 
-    func snapshot() async {
-        result = await engine.snapshot()
-    }
-
-    // MARK: Thumbnails (in-memory, on-demand)
-
-    private let thumbnailSize = 128
-    private let maxThumbnailSourceBytes: Int64 = 16 * 1024 * 1024
-
-    /// Files whose thumbnail couldn't be produced (corrupt/false-positive carves). Tracked so we
-    /// don't re-read the device on every re-render — that turned a few bad carves into a flood of
-    /// reads that starved real work (preview/export) on the serialized device reader.
+    private let thumbnails = NSCache<NSString, NSImage>()
+    private var thumbnailGeneration = 0
     private var thumbnailFailed: Set<FileID> = []
 
-    func thumbnail(for file: RecoverableFile) -> NSImage? {
-        if let existing = thumbnails[file.id] { return existing }
-        guard !thumbnailLoading.contains(file.id), !thumbnailFailed.contains(file.id) else { return nil }
-        guard canThumbnail(file) else { return nil }
-        thumbnailLoading.insert(file.id)
-        Task { await generateThumbnail(for: file) }
-        return nil
-    }
-
-    private func canThumbnail(_ file: RecoverableFile) -> Bool {
-        file.fileType == .image || file.fileType == .video
-    }
-
-    private func generateThumbnail(for file: RecoverableFile) async {
-        let produced: Bool
-        switch file.fileType {
-        case .image: produced = await generateImageThumbnail(for: file)
-        case .video: produced = await generateVideoThumbnail(for: file)
-        default: produced = false
-        }
-        thumbnailLoading.remove(file.id)
-        // Remember failures so we don't retry (and re-read the device) on every render.
-        if !produced { thumbnailFailed.insert(file.id) }
-    }
-
-    private func generateImageThumbnail(for file: RecoverableFile) async -> Bool {
+    func thumbnail(for file: RecoverableFile) async -> NSImage? {
+        let generation = thumbnailGeneration
+        let key = file.id.rawValue as NSString
+        if let cached = thumbnails.object(forKey: key) { return cached }
+        guard !thumbnailFailed.contains(file.id), file.fileType == .image || file.fileType == .video else { return nil }
         do {
-            let content: SecureData
-            if file.id.rawValue.hasPrefix("mounted:"),
-               let contentReader = contentReader(for: file) {
-                content = try await contentReader.readAll(maxLength: maxThumbnailSourceBytes)
+            try await Task.sleep(for: .milliseconds(100))
+            let reader = try await contentReader(for: file)
+            try Task.checkCancellation()
+            let cgImage: CGImage
+            if file.fileType == .image {
+                cgImage = try await reader.decodeImage(maxBytes: 16 * 1024 * 1024, pixels: 128)
             } else {
-                content = try await engine.readContent(for: file, maxLength: maxThumbnailSourceBytes)
+                let ext = (file.displayName as NSString).pathExtension
+                let loader = InMemoryAssetLoader(contentReader: reader, fileExtension: ext)
+                defer { withExtendedLifetime(loader) {} }
+                let asset = loader.makeAsset()
+                let duration = try await asset.load(.duration)
+                try Task.checkCancellation()
+                let generator = AVAssetImageGenerator(asset: asset)
+                generator.maximumSize = NSSize(width: 128, height: 128)
+                generator.appliesPreferredTrackTransform = true
+                let time = CMTime(seconds: min(1, CMTimeGetSeconds(duration) / 2), preferredTimescale: 600)
+                cgImage = try await generator.image(at: time).image
             }
-            defer { content.wipe() }
-            guard let fullImage = content.withUnsafeBytes({ buf in NSImage(data: Data(buf)) }) else { return false }
-            thumbnails[file.id] = downscale(fullImage, to: thumbnailSize)
-            return true
+            try Task.checkCancellation()
+            guard generation == thumbnailGeneration else { return nil }
+            let image = NSImage(cgImage: cgImage, size: .zero)
+            thumbnails.setObject(image, forKey: key, cost: cgImage.bytesPerRow * cgImage.height)
+            return image
         } catch {
-            return false
+            if !Task.isCancelled && generation == thumbnailGeneration { thumbnailFailed.insert(file.id) }
+            return nil
         }
-    }
-
-    private func generateVideoThumbnail(for file: RecoverableFile) async -> Bool {
-        guard let contentReader = contentReader(for: file) else { return false }
-        let ext = (file.displayName as NSString).pathExtension
-        let loader = InMemoryAssetLoader(contentReader: contentReader, fileExtension: ext)
-        let asset = loader.makeAsset()
-
-        do {
-            let duration = try await asset.load(.duration)
-            let generator = AVAssetImageGenerator(asset: asset)
-            generator.maximumSize = NSSize(width: thumbnailSize, height: thumbnailSize)
-            generator.appliesPreferredTrackTransform = true
-
-            let time = CMTime(seconds: min(1.0, CMTimeGetSeconds(duration) / 2), preferredTimescale: 600)
-            let cgImage = try await generator.image(at: time).image
-            thumbnails[file.id] = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-            return true
-        } catch {
-            // Best-effort — video may be corrupted.
-            return false
-        }
-    }
-
-    private func downscale(_ image: NSImage, to maxPx: Int) -> NSImage {
-        let size = image.size
-        guard size.width > CGFloat(maxPx) || size.height > CGFloat(maxPx) else { return image }
-        let scale = min(CGFloat(maxPx) / size.width, CGFloat(maxPx) / size.height)
-        let newSize = NSSize(width: size.width * scale, height: size.height * scale)
-
-        let result = NSImage(size: newSize)
-        result.lockFocus()
-        image.draw(in: NSRect(origin: .zero, size: newSize),
-                   from: NSRect(origin: .zero, size: size),
-                   operation: .copy, fraction: 1.0)
-        result.unlockFocus()
-        return result
     }
 
     // MARK: Preview
@@ -446,71 +344,141 @@ final class RecoverySessionViewModel {
         previewFile = nil
     }
 
-    /// Returns a `FileContentReader` for the file. For mounted-filesystem files (ID starts with
-    /// "mounted:"), creates a `MountedFileReader` from the file's path. For raw/image files,
-    /// uses the existing raw reader.
-    func contentReader(for file: RecoverableFile) -> FileContentReader? {
-        if file.id.rawValue.hasPrefix("mounted:"), let path = file.originalPath {
-            // Find the mount point from the device info
-            if let device = devices.first(where: { $0.id == file.sourceDeviceID }),
-               let mountPoint = device.partitions.first(where: { $0.mountPoint != nil })?.mountPoint {
-                let url = mountPoint.appendingPathComponent(path)
-                // Create a synchronous wrapper for the async MountedFileReader
-                let source = SyncFileReader(url: url)
-                return FileContentReader(file: file, source: source)
-            }
+    // MARK: Repair
+
+    /// Healthy same-format clips found in the scan, usable as repair references.
+    nonisolated static func repairReferenceCandidates(in files: [RecoverableFile]) async -> [RecoverableFile] {
+        files.filter { file in
+            guard file.fileType == .video, !file.isLowConfidence else { return false }
+            return file.signatureMatch == "MP4 video" || file.signatureMatch == "QuickTime video"
         }
-        guard let reader else { return nil }
-        return FileContentReader(file: file, source: reader)
     }
 
-    // MARK: Export (the only content-writing path)
+    func openRepair(for file: RecoverableFile) {
+        resetRepairResult()
+        repairFile = file
+        let stem = (file.displayName as NSString).deletingPathExtension
+        repairedSuggestedName = "\(stem)_repaired.mp4"
+    }
 
-    func exportSelected(_ files: [RecoverableFile], to directory: URL) async {
-        lastError = nil
-        exportProgress = nil
-        lastExportedFiles = []
+    func discardRepair() {
+        resetRepairResult()
+        repairFile = nil
+        isRepairing = false
+    }
 
-        let (stream, cont) = AsyncStream<ExportProgress>.makeStream()
-        let manager = ExportManager()
+    func resetRepairResult() {
+        repairedBytes?.wipe()
+        repairedBytes = nil
+        repairReport = nil
+        repairError = nil
+        repairProgress = nil
+    }
 
-        // Split files by source: mounted (read by path) vs raw/image (read by offset)
-        let mountedFiles = files.filter { $0.id.rawValue.hasPrefix("mounted:") }
-        let rawFiles = files.filter { !$0.id.rawValue.hasPrefix("mounted:") }
-
-        let work = Task<[URL], Error> {
-            defer { cont.finish() }
-            var written: [URL] = []
-
-            // Export mounted files via their filesystem path
-            for file in mountedFiles {
-                guard let path = file.originalPath,
-                      let device = devices.first(where: { $0.id == file.sourceDeviceID }),
-                      let mountPoint = device.partitions.first(where: { $0.mountPoint != nil })?.mountPoint else { continue }
-                let url = mountPoint.appendingPathComponent(path)
-                let source = SyncFileReader(url: url)
-                let result = try await manager.export(files: [file], from: source, to: directory, progress: cont)
-                written.append(contentsOf: result)
-            }
-
-            // Export raw/image files via the existing reader
-            if !rawFiles.isEmpty, let reader {
-                let result = try await manager.export(files: rawFiles, from: reader, to: directory, progress: cont)
-                written.append(contentsOf: result)
-            }
-
-            return written
+    /// Runs the index rebuild against a reference. The reference is either another healthy
+    /// clip from the same scan (same raw reader, its own byte range) or any MP4 on disk.
+    /// SECURITY: the repaired clip is assembled in RAM (`SecureData`) and only leaves through
+    /// `ExportManager` when the user saves it.
+    func startRepair(of file: RecoverableFile,
+                     referenceCandidate: RecoverableFile?,
+                     referenceURL: URL?) async {
+        guard let reader else {
+            repairError = "The source device is no longer available."
+            return
+        }
+        guard referenceCandidate != nil || referenceURL != nil else {
+            repairError = "Choose a reference clip first."
+            return
         }
 
-        for await p in stream {
-            exportProgress = p
-        }
+        isRepairing = true
+        repairError = nil
+        repairReport = nil
+        repairProgress = MP4RepairProgress(phase: .analyzing, fraction: 0)
 
         do {
-            lastExportedFiles = try await work.value
+            let referenceReader: any RawBlockReader
+            let referenceSource: MP4RepairSource
+            if let candidate = referenceCandidate {
+                referenceReader = reader
+                referenceSource = MP4RepairSource(offset: candidate.byteOffset, size: candidate.size)
+            } else if let url = referenceURL {
+                let fileReader = try await URLBlockReader(url: url)
+                let total = await fileReader.totalSize
+                guard total > 0 else {
+                    repairError = "The reference clip could not be read."
+                    isRepairing = false
+                    return
+                }
+                referenceReader = fileReader
+                referenceSource = MP4RepairSource(offset: 0, size: total)
+            } else {
+                repairError = "Choose a reference clip first."
+                isRepairing = false
+                return
+            }
+
+            let (data, report) = try await MP4Repairer().repair(
+                broken: MP4RepairSource(offset: file.byteOffset, size: file.size),
+                brokenReader: reader,
+                reference: referenceSource,
+                referenceReader: referenceReader,
+                progress: { [weak self] update in
+                    guard !Task.isCancelled else { return }
+                    Task { @MainActor in
+                        if self?.isRepairing == true && self?.repairFile?.id == file.id {
+                            self?.repairProgress = update
+                        }
+                    }
+                }
+            )
+            guard !Task.isCancelled, repairFile?.id == file.id else {
+                data.wipe()
+                return
+            }
+            repairedBytes = data
+            repairReport = report
+        } catch let error as MP4RepairError {
+            guard !Task.isCancelled else { return }
+            repairError = error.localizedDescription
+        } catch is CancellationError {
+            guard !Task.isCancelled else { return }
+            repairError = nil
         } catch {
-            lastError = "Export failed: \(error.localizedDescription)"
+            guard !Task.isCancelled else { return }
+            repairError = "Repair failed: \(error.localizedDescription)"
         }
+        repairProgress = nil
+        isRepairing = false
+    }
+
+    /// Writes the repaired clip to a user-chosen path. This is the only path repaired content
+    /// takes to disk — through `ExportManager`, on explicit user action.
+    func saveRepairedCopy(to url: URL) async throws {
+        guard let repairedBytes else { throw RecoverDError.deviceUnavailable }
+        try await ExportManager().export(data: repairedBytes, to: url)
+    }
+
+    private func source(for file: RecoverableFile) async throws -> any RawBlockReader {
+        if file.id.rawValue.hasPrefix("mounted:") {
+            guard let path = file.originalPath,
+                  let device = devices.first(where: { $0.id == file.sourceDeviceID }),
+                  let mountPoint = device.partitions.compactMap(\.mountPoint).first else {
+                throw RecoverDError.deviceUnavailable
+            }
+            return try await URLBlockReader(url: mountPoint.appendingPathComponent(path))
+        }
+        guard let reader else { throw RecoverDError.deviceUnavailable }
+        return reader
+    }
+
+    func contentReader(for file: RecoverableFile) async throws -> FileContentReader {
+        FileContentReader(file: file, source: try await source(for: file))
+    }
+
+    func export(_ file: RecoverableFile, to directory: URL) async throws {
+        let source = try await source(for: file)
+        _ = try await ExportManager().export(files: [file], from: source, to: directory)
     }
 
     // MARK: Quit / wipe
@@ -530,11 +498,14 @@ final class RecoverySessionViewModel {
     /// releases all recovered content, and doesn't leave a half-finished scan resident.
     func wipeAllOnQuit() {
         progressTask?.cancel(); progressTask = nil
-        devicePollTask?.cancel(); devicePollTask = nil
-        thumbnails.removeAll()
-        thumbnailLoading.removeAll()
+        preparationTask?.cancel(); preparationTask = nil
+        thumbnailGeneration += 1
+        thumbnails.removeAllObjects()
         thumbnailFailed.removeAll()
         previewFile = nil
+        repairedBytes?.wipe()
+        repairedBytes = nil
+        repairFile = nil
         result = nil
         lastError = nil
         progress = ScanProgress()

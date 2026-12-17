@@ -35,6 +35,7 @@ public struct MountedVolumeScanner {
             ) else { return }
 
             for entry in entries {
+                if Task.isCancelled { return }
                 let name = entry.lastPathComponent
                 let relativePath = parentPath.isEmpty ? name : "\(parentPath)/\(name)"
 

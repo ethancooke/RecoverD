@@ -118,7 +118,7 @@ public actor ScanEngine {
 
     public func subscribeProgress() -> AsyncStream<ScanProgress> {
         let id = UUID()
-        let (stream, cont) = AsyncStream<ScanProgress>.makeStream()
+        let (stream, cont) = AsyncStream<ScanProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
         cont.yield(progress)
         cont.onTermination = { [weak self] _ in
             Task { await self?.removeSubscriber(id) }
@@ -149,12 +149,16 @@ public actor ScanEngine {
             // Prefer the boot-sector probe (ground truth on the actual reader) over the OS content
             // hint; fall back to the hint for filesystems we can't magic-probe (APFS/HFS+).
             var parser = await probeFilesystemParser(for: device, reader: reader)
+            try Task.checkCancellation()
             if parser == nil {
                 parser = makeFilesystemParser(for: device, reader: reader)
             }
             if let parser {
                 let parsed = try await parser.parse()
-                files.append(contentsOf: parsed)
+                try Task.checkCancellation()
+                let verified = await verifyISOIndexState(parsed, reader: reader)
+                try Task.checkCancellation()
+                files.append(contentsOf: verified)
                 progress.filesFound = files.count
                 broadcast()
             }
@@ -163,17 +167,21 @@ public actor ScanEngine {
                 progress.phase = .carving
                 broadcast()
                 try await carve(device: device, baseReader: reader)
+                try Task.checkCancellation()
             }
 
             progress.phase = .finalizing
+            files = joinCarvedVideosWithDeletedEntries(files)
             progress.bytesScanned = device.totalSize
             progress.phase = .complete
             finishedAt = Date()
             broadcast()
         } catch is CancellationError {
+            guard !Task.isCancelled else { return }
             progress.phase = .cancelled
             broadcast()
         } catch {
+            guard !Task.isCancelled else { return }
             errors.append(ScanError(code: "scan", message: String(describing: error)))
             progress.phase = .failed
             broadcast()
@@ -195,6 +203,7 @@ public actor ScanEngine {
         }
         defer { if ownsCache, let c = reader as? CachingBlockReader { Task { await c.purge() } } }
         let total = await reader.totalSize
+        try Task.checkCancellation()
         let chunkSize = 4 * 1024 * 1024
         let overlap = 64
         var offset: Int64 = 0
@@ -237,6 +246,7 @@ public actor ScanEngine {
             }
 
             let chunk = try await task.value
+            try Task.checkCancellation()
             let chunkCount = chunk.count
             if chunkCount == 0 { chunk.wipe(); break }
             bytesRead += Int64(chunkCount)
@@ -365,6 +375,7 @@ public actor ScanEngine {
             for hit in tiffHits {
                 let cap = min(tiffMaxSize, total - hit.start)
                 let (size, valid) = try await resolveTIFFSize(start: hit.start, cap: cap, reader: reader)
+                try Task.checkCancellation()
                 guard valid else { continue }
                 // RAW is always multi-MB; a tiny parsed size means we missed a vendor-specific
                 // raw-data tag, so keep the cap rather than truncate the recovery.
@@ -380,6 +391,7 @@ public actor ScanEngine {
             for start in ebmlHits {
                 let cap = min(ebmlMaxSize, total - start)
                 let (size, valid) = try await resolveEBMLSize(start: start, cap: cap, reader: reader)
+                try Task.checkCancellation()
                 guard valid else { continue }
                 files.append(carver.makeContainerFile(
                     fileExtension: "mkv", fileType: .video, displayName: "Matroska/WebM video",
@@ -392,6 +404,7 @@ public actor ScanEngine {
             for start in rafHits {
                 let cap = min(rafMaxSize, total - start)
                 let size = try await resolveRAFSize(start: start, cap: cap, reader: reader)
+                try Task.checkCancellation()
                 files.append(carver.makeContainerFile(
                     fileExtension: "raf", fileType: .image, displayName: "Fujifilm RAW",
                     offset: start, size: size, confidence: 0.8, deviceID: device.id
@@ -403,13 +416,18 @@ public actor ScanEngine {
             for hit in isoHits {
                 let cap = min(isoMaxSize, total - hit.start)
                 let (size, hasMoov) = try await walkISOBMFFSize(start: hit.start, cap: cap, reader: reader)
+                try Task.checkCancellation()
                 let form = SignatureFileCarver.isoBMFFType(brand: hit.brand)
-                files.append(carver.makeContainerFile(
+                var carvedFile = carver.makeContainerFile(
                     fileExtension: form.fileExtension, fileType: form.fileType,
                     displayName: form.displayName, offset: hit.start, size: size,
                     // No moov ⇒ a fragment or false positive that can't play — flag it low.
                     confidence: hasMoov ? 0.85 : 0.4, deviceID: device.id
-                ))
+                )
+                if !hasMoov, form.fileType == .video {
+                    carvedFile.repairHint = .mp4MissingMoov
+                }
+                files.append(carvedFile)
                 progress.filesFound = files.count
             }
 
@@ -422,6 +440,7 @@ public actor ScanEngine {
                 let (size, footerFound) = try await resolveCarvedSize(
                     signature: hit.signature, start: hit.offset, total: total, reader: reader
                 )
+                try Task.checkCancellation()
                 if isMPEGPack { mpegConsumedUntil = hit.offset + size }
 
                 files.append(carver.makeFile(
@@ -628,6 +647,79 @@ public actor ScanEngine {
             pos += parsed.size
         }
         return (min(max(pos - start, 0), cap), hasMoov)
+    }
+
+    /// Post-checks parser-recovered ISO-BMFF videos (MP4/MOV/M4V) for a missing `moov` index.
+    ///
+    /// A deleted FAT/exFAT entry can name an MP4 whose tail — where most recorders write the
+    /// index — was never written or got overwritten after deletion. Such a file parses as a
+    /// normal metadata entry but can't play, and unlike a carve it carries no moov signal.
+    /// Only files whose content is contiguous (`extents` nil or single-run) are checked: the box
+    /// walk needs a linear byte range. Anything that doesn't walk as ISO boxes is left untouched,
+    /// so AVI/garbage/named-wrong files are unaffected.
+    nonisolated func verifyISOIndexState(
+        _ input: [RecoverableFile], reader: any RawBlockReader
+    ) async -> [RecoverableFile] {
+        let isoExtensions: Set<String> = ["mp4", "mov", "m4v"]
+        var result = input
+        for index in result.indices {
+            if Task.isCancelled { break }
+            let file = result[index]
+            guard file.fileType == .video,
+                  isoExtensions.contains((file.displayName as NSString).pathExtension.lowercased()),
+                  file.byteOffset >= 0, file.size > 16,
+                  isLinearContent(of: file) else { continue }
+            guard let (walked, hasMoov) = try? await walkISOBMFFSize(
+                start: file.byteOffset, cap: file.size, reader: reader
+            ), walked >= 8 else { continue }
+            if !hasMoov {
+                result[index].confidence = min(result[index].confidence, 0.4)
+                result[index].repairHint = .mp4MissingMoov
+            }
+        }
+        return result
+    }
+
+    /// Renames carved MP4/MOV/M4V results to the deleted directory entry they belong to,
+    /// matched by size. A deleted entry whose cluster pointer was zeroed on deletion points at
+    /// the wrong data, so it carries no repair hint even when the moov walk fails — but the
+    /// deep carve found the real content by signature. Joining them gives the carved copy the
+    /// file's true name (and timestamps), so "_WK.MP4" appears with a repair wrench on the data
+    /// that is actually recoverable. Deleted entries that already have a repair hint are left
+    /// alone: their own position is verified, so renaming their twin would only add noise.
+    nonisolated func joinCarvedVideosWithDeletedEntries(_ input: [RecoverableFile]) -> [RecoverableFile] {
+        let isoExtensions: Set<String> = ["mp4", "mov", "m4v"]
+        let deletedEntries = input.enumerated().filter { entry in
+            entry.element.allocationStatus == .deleted
+                && entry.element.repairHint == nil
+                && isoExtensions.contains((entry.element.displayName as NSString).pathExtension.lowercased())
+        }
+        var used = Set<Int>()
+        var result = input
+        for index in result.indices {
+            let file = result[index]
+            guard file.isCarved, file.fileType == .video,
+                  isoExtensions.contains((file.displayName as NSString).pathExtension.lowercased()) else { continue }
+            let exact = deletedEntries.first { !used.contains($0.offset) && $0.element.size == file.size }
+            let near = exact ?? deletedEntries.first {
+                !used.contains($0.offset) && abs($0.element.size - file.size) <= 4096
+            }
+            guard let match = exact ?? near else { continue }
+            used.insert(match.offset)
+            result[index].displayName = match.element.displayName
+            result[index].originalPath = match.element.originalPath
+            result[index].creationDate = match.element.creationDate
+            result[index].modificationDate = match.element.modificationDate
+        }
+        return result
+    }
+
+    private nonisolated func isLinearContent(of file: RecoverableFile) -> Bool {
+        guard let extents = file.extents, !extents.isEmpty else { return true }
+        guard extents[0].offset == file.byteOffset else { return false }
+        return zip(extents, extents.dropFirst()).allSatisfy {
+            $0.1.offset == $0.0.offset + $0.0.length
+        }
     }
 
     /// Parses the TIFF IFD chain (and SubIFDs) from `start` to find the file's real end and confirm

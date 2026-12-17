@@ -1,92 +1,111 @@
 import SwiftUI
-import AppKit
-import UniformTypeIdentifiers
 import RecoverDCore
 import RecoverDEngine
 
-/// The export sheet: choose a destination folder, then write *only the selected* recovered
-/// files there. This is the single content-writing path in the app.
 struct ExportView: View {
-    @Bindable var session: RecoverySessionViewModel
+    let session: RecoverySessionViewModel
     let files: [RecoverableFile]
+    var hiddenCount = 0
 
-    @State private var destination: URL?
-    @State private var isExporting = false
     @Environment(\.dismiss) private var dismiss
+    @State private var destination: URL?
+    @State private var saved = 0
+    @State private var isExporting = false
+    @State private var stopRequested = false
+    @State private var failure: String?
+
+    private var complete: Bool { saved == files.count }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Recover selected files")
-                .font(.headline)
-
-            Text("These \(files.count) file(s) will be written to the folder you choose. " +
-                 "Everything else stays in memory.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            destinationPicker
-
-            if let progress = session.exportProgress {
+        VStack(alignment: .leading, spacing: 18) {
+            if complete {
+                Label(saved == 1 ? "1 file saved" : "\(saved) files saved", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                    .font(.title2.bold())
+            } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    ProgressView(value: Double(progress.exported), total: Double(max(progress.total, 1)))
-                    Text("\(progress.exported)/\(progress.total) — \(progress.currentFileName)")
-                        .font(.caption)
+                    Text(files.count == 1 ? "Recover 1 file" : "Recover \(files.count) files")
+                        .font(.title2.bold())
+                    Text("Save copies on a different drive to avoid overwriting lost files.")
                         .foregroundStyle(.secondary)
+                    if hiddenCount > 0 {
+                        Label("\(hiddenCount) of the selected files are hidden by filters.", systemImage: "line.3.horizontal.decrease.circle")
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
-            if !session.lastExportedFiles.isEmpty {
-                Label("Exported \(session.lastExportedFiles.count) file(s) to disk.",
-                      systemImage: "checkmark.seal.fill")
-                    .foregroundStyle(.green)
+            HStack {
+                Image(systemName: "folder.fill").foregroundStyle(.tint)
+                Text(destination?.path ?? "Choose a destination folder")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(destination == nil ? .secondary : .primary)
+                Spacer()
+                if saved == 0 {
+                    Button("Choose…") { chooseFolder() }.disabled(isExporting)
+                }
             }
+            .padding(12)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
 
-            if let error = session.lastError {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
+            if isExporting || (saved > 0 && !complete) {
+                VStack(alignment: .leading, spacing: 6) {
+                    ProgressView(value: Double(saved), total: Double(files.count))
+                    Text("\(saved) of \(files.count) saved").monospacedDigit()
+                    if isExporting && !complete {
+                        Text(files[saved].displayName).lineLimit(1).truncationMode(.middle)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if let failure {
+                Label(failure, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
-                    .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
-            Spacer()
-            buttonBar
-        }
-        .padding(20)
-        .frame(width: 480, height: 360)
-    }
-
-    private var destinationPicker: some View {
-        HStack {
-            Image(systemName: "folder")
-            Text(destination?.path ?? "No destination chosen")
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .foregroundStyle(destination == nil ? .secondary : .primary)
-            Spacer()
-            Button("Choose…") { chooseFolder() }
-                .help("Select a folder on your Mac where the recovered files will be saved")
-        }
-        .padding(8)
-        .background(.thinMaterial)
-        .cornerRadius(8)
-    }
-
-    private var buttonBar: some View {
-        HStack {
-            Spacer()
-            Button("Cancel") { dismiss() }
-                .help("Close this sheet without writing anything to disk")
-            Button("Recover to Disk") {
-                guard let destination else { return }
-                isExporting = true
-                Task {
-                    await session.exportSelected(files, to: destination)
-                    isExporting = false
+            HStack {
+                if saved > 0, let destination {
+                    Button("Show in Finder") { NSWorkspace.shared.open(destination) }
+                }
+                Spacer()
+                if isExporting {
+                    Button(stopRequested ? "Stopping…" : "Stop After This File") { stopRequested = true }
+                        .disabled(stopRequested || saved + 1 >= files.count)
+                } else {
+                    Button(saved == 0 ? "Cancel" : "Done") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                    if !complete {
+                        Button(saved > 0 ? "Resume" : "Recover to Disk") {
+                            guard let destination else { return }
+                            isExporting = true
+                            stopRequested = false
+                            Task { await recover(to: destination) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(destination == nil)
+                    }
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(destination == nil || files.isEmpty || isExporting)
-            .help("Write the selected files to the chosen destination folder. This is the only action that persists recovered content to your Mac.")
+        }
+        .padding(24)
+        .frame(width: 480)
+        .interactiveDismissDisabled(isExporting)
+    }
+
+    private func recover(to destination: URL) async {
+        failure = nil
+        defer { isExporting = false }
+        while !complete && !stopRequested {
+            let file = files[saved]
+            do {
+                try await session.export(file, to: destination)
+                saved += 1
+            } catch {
+                let message = (error as? RecoverDError)?.localizedDescription ?? error.localizedDescription
+                failure = "Couldn’t save \(file.displayName). \(message)"
+                return
+            }
         }
     }
 
@@ -98,5 +117,6 @@ struct ExportView: View {
         panel.title = "Choose a recovery destination"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         destination = url
+        failure = nil
     }
 }
