@@ -23,10 +23,10 @@ being executed or persisted on the host.
 
 ## Status
 
-📦 **v0.1.0 — first release.** A signed + notarized build is on the
-[Releases page](https://github.com/ethancooke/RecoverD/releases/latest). It's early — APFS/HFS+
-recovery isn't built yet (see [Next steps](#next-steps)) — but the core recovery workflow is
-implemented and tested end-to-end against fixture images and real external devices:
+**[RecoverD 0.2.0](https://github.com/ethancooke/RecoverD/releases/tag/v0.2.0)** adds live
+thumbnails, recovery quality filters, and new ways to save partial photos and videos.
+The signed and notarized build runs on Apple Silicon Macs with macOS 14 or later.
+APFS and HFS+ recovery remain [planned](#next-steps).
 
 - **File-system parsers**: **exFAT** (live + deleted-file recovery, FAT-chain extents, recursive
   directory walk), **FAT12/16/32** (BPB, FAT12/16/32 type detection, 8.3 + LFN decoding, `0xE5`
