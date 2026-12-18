@@ -31,7 +31,11 @@ The partial exports use the in-memory recovery path and write through [ExportMan
 
 [EXFATParser](../Sources/RecoverDEngine/Filesystems/EXFATParser.swift) cleared the in-use bit, then looked for stream and filename entries with values 0x06 and 0x01. The secondary-entry bit survives that mask. The correct masked values are 0x40 and 0x41, corresponding to live 0xC0 and 0xC1. The original fixture repeated the error. With standard bytes the previous code found neither test file. The corrected parser also follows contiguous subdirectories when NoFatChain is set and limits files to initialized, readable bytes. See the [Microsoft exFAT specification, sections 6 and 7](https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification).
 
-[ScanEngine](../Sources/RecoverDEngine/Scanning/ScanEngine.swift) previously stopped Deep Scan if the filesystem parser threw. It now records a warning and continues searching raw bytes for format signatures. Quick Scan still reports the failure. Known file extents are used for MP4 inspection and repair, including the reference recording. A deleted name is transferred to a carved video only for a unique exact size match. Treat that name and its dates as tentative. Previously a 4096-byte tolerance and first-match selection could mislabel adjacent recordings.
+[ScanEngine](../Sources/RecoverDEngine/Scanning/ScanEngine.swift) previously stopped Deep Scan if the filesystem parser threw. It now records a warning and continues searching raw bytes for format signatures. Quick Scan still reports the failure. Known file extents are used for MP4 inspection and repair, including the reference recording. Outside FAT12/16/32, RecoverD associates deleted MP4-family names with carved videos only on a unique exact size match.
+
+[FAT12/16/32](../Sources/RecoverDEngine/Filesystems/FAT32Parser.swift) checks the active allocation table. A deleted entry can supply a contiguous prefix only up to the first allocated or unavailable cluster or the end of the readable volume. If the first cluster is missing or allocated, Quick Scan skips that entry. A JPEG, AVI, MP4, M4V or MOV with an unrecognized header appears under **Uncertain**. Free clusters may still contain overwritten data.
+
+Deep Scan can suggest a deleted name when the location is missing, in use or has the wrong header. It requires one deleted entry and one high-confidence match of the same format and exact size starting at a cluster boundary and entirely in free space. **Possible deleted name** means the association and date are tentative. Check the preview. Deep Scan also lists independent signature matches, which may include live files or overlap other data.
 
 ### Format-specific boundaries
 
@@ -56,6 +60,8 @@ The reference provides decoder settings and timing. Missing in-band sequence par
 
 ### AVI
 
+RecoverD asks macOS whether it can play the AVI and decode a video track. If playback fails, the preview looks for a complete Motion JPEG frame in the first MiB and shows it as a still. You can try **Save Silent AVI…** even when the player cannot open the original.
+
 The old scanner trusted a single RIFF length. That could cut off a large recording or include unrelated bytes after an interrupted write. The [AVI RIFF specification](https://learn.microsoft.com/en-us/windows/win32/directshow/avi-riff-file-reference) describes the movie data and the optional index. [OpenDML AVI](https://www.loc.gov/preservation/digital/formats/fdd/fdd000442.shtml) also uses continuation sections.
 
 [AVIRecovery](../Sources/RecoverDEngine/Repair/AVIRecovery.swift) follows adjacent, complete AVIX sections for raw recovery. With an implausible RIFF length it looks for complete chunks within a bounded range. Silent export uses the stream headers, padded chunk lengths, stream number and JPEG start/end markers to select frames and build a fresh index. A damaged interior can still pass these checks. Other codecs and recordings with missing stream headers need a different repair path.
@@ -74,7 +80,7 @@ These examples measure one cut point on generated media. They cannot estimate re
 
 ## Remaining opportunities, in priority order
 
-1. **Distinguish missing data from readable data.** Record bad sectors and missing ranges, retry smaller reads after I/O errors, and flag overlaps with currently allocated clusters. A deleted FAT or exFAT file can be fragmented or overwritten. A contiguous estimate can silently mix files. Ordinary raw export may include unrelated bytes.
+1. **Distinguish missing data from readable data.** Record bad sectors and missing ranges, retry smaller reads after I/O errors, and extend the FAT allocation checks to exFAT. A deleted FAT or exFAT file can be fragmented or overwritten. A contiguous estimate can silently mix files. Ordinary raw export may include unrelated bytes.
 2. **Use surviving indexes before guessing.** Validate MP4 sample tables against readable ranges, retain complete keyframe groups, and recover timestamps from surviving tables. Handle logical [fragmented MP4](https://www.w3.org/TR/mse-byte-stream-format-isobmff/) separately using its initialization section and movie fragments. Physical [camera file fragmentation](https://www.cgsecurity.org/testdisk_doc/photorec_video.html) needs evidence linking nonadjacent ranges. Carving currently starts at a file-type box and can miss isolated media payloads.
 3. **Verify decoded output.** Check multiple points in each recovered video and report gaps. For JPEGs, try embedded thumbnails when the main image fails and use restart markers to isolate damage. For AVI, extend frame recovery across AVIX sections. Build a fixture library from consenting camera owners with known originals, partial overwrites, truncation, deleted metadata and separated extents.
 4. **Bound memory on large exports.** Stream verified ranges through ExportManager and keep a compact sample index. The current MP4 rebuild and ordinary export can allocate buffers proportional to the file size. The AVI preview action deliberately limits the search window.

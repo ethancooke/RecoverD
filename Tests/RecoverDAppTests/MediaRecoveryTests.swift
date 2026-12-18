@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import AVFoundation
 import Testing
 import RecoverDCore
 import RecoverDEngine
@@ -81,6 +82,8 @@ struct MediaRecoveryTests {
             #expect(error < 10 * top)
             return
         case "avi":
+            let still = try await carved.firstAVIFrame(pixels: 2048)
+            #expect(still.width == 320 && still.height == 240)
             let (data, frames) = try await AVIRecovery.salvage(carved)
             defer { data.wipe() }
             count = frames
@@ -104,6 +107,33 @@ struct MediaRecoveryTests {
         #expect(count >= expected.count / 2)
         #expect(count < expected.count)
         #expect(expected.starts(with: actual))
+    }
+
+    @Test(arguments: ["avi", "mp4"])
+    func validatesPlaybackAgainstNativeAsset(_ ext: String) async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let codec = ext == "avi" ? "mjpeg" : "libx264"
+        _ = try ffmpeg(["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=12", "-t", "1", "-c:v", codec, url.path])
+        let reader = try await URLBlockReader(url: url)
+        let file = RecoverableFile(id: FileID(ext), displayName: url.lastPathComponent, fileType: .video,
+                                   size: await reader.totalSize, byteOffset: 0, sourceDeviceID: DeviceID(ext))
+        let content = FileContentReader(file: file, source: reader)
+        let loader = InMemoryAssetLoader(contentReader: content, fileExtension: ext.uppercased())
+        defer { withExtendedLifetime(loader) {} }
+        let native = AVURLAsset(url: url)
+        let tracks = try? await native.loadTracks(withMediaType: .video)
+        let decodable = try? await tracks?.first?.load(.isDecodable)
+        let playable = try? await native.load(.isPlayable)
+        if ext == "avi", playable != true || decodable != true {
+            await #expect(throws: (any Error).self) { _ = try await loader.playableAsset() }
+            let still = try await content.firstAVIFrame(pixels: 2048)
+            #expect(still.width == 320 && still.height == 240)
+        } else {
+            let asset = try await loader.playableAsset()
+            let frame = try await AVAssetImageGenerator(asset: asset).image(at: .zero).image
+            #expect(frame.width == 320 && frame.height == 240)
+        }
     }
 }
 

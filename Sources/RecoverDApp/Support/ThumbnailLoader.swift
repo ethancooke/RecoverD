@@ -118,15 +118,23 @@ final class ThumbnailLoader {
 }
 
 extension FileContentReader {
+    func firstAVIFrame(pixels: Int) async throws -> CGImage {
+        let frame = try await AVIRecovery.firstJPEGFrame(self)
+        defer { frame.wipe() }
+        var data = frame.withUnsafeBytes { Data($0) }
+        defer { data.resetBytes(in: 0..<data.count) }
+        try Task.checkCancellation()
+        guard let image = Self.thumbnail(data, pixels: pixels, embeddedOnly: false) else {
+            throw RecoverDError.invalidRange
+        }
+        return image
+    }
+
     func decodeThumbnail() async throws -> CGImage {
         let pixels = 128
         let ext = (file.displayName as NSString).pathExtension.lowercased()
         if file.fileType == .video {
-            if ext == "avi", let frame = try? await AVIRecovery.firstJPEGFrame(self) {
-                defer { frame.wipe() }
-                let image = frame.withUnsafeBytes { Self.thumbnail(Data($0), pixels: pixels, embeddedOnly: false) }
-                if let image { return image }
-            }
+            if ext == "avi", let image = try? await firstAVIFrame(pixels: pixels) { return image }
             try Task.checkCancellation()
             let loader = InMemoryAssetLoader(contentReader: self, fileExtension: ext, byteLimit: 8 * 1024 * 1024)
             defer { withExtendedLifetime(loader) {} }

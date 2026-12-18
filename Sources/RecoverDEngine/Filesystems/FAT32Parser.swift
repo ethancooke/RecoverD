@@ -31,10 +31,6 @@ import RecoverDCore
 ///   - **Deleted** files (first byte 0xE5): the first character of the 8.3 name is lost. The
 ///     first cluster and size usually survive in the 8.3 entry, but the FAT chain is freed
 ///     (entry = 0), so `extents` is nil and we fall back to a contiguous heuristic.
-///
-/// SECURITY: reads only metadata (boot sector, FAT, directory entries) into transient buffers.
-/// File *content* is never read here — it is fetched on demand at preview/export via
-/// `readContent(of:from:)` into `SecureData`.
 public struct FAT32Parser: FilesystemParser {
     public let displayName = "FAT32"
     private let reader: any RawBlockReader
@@ -46,10 +42,144 @@ public struct FAT32Parser: FilesystemParser {
     }
 
     public func parse() async throws -> [RecoverableFile] {
+        try await parseForScan().files
+    }
+
+    func parseForScan() async throws -> (files: [RecoverableFile], matches: DeletedMatches?) {
         let volume = try await readBootSector()
         let fat = try await readFAT(volume: volume)
         var visited: Set<UInt32> = []
-        return try await walkRootDirectory(volume: volume, fat: fat, visited: &visited)
+        let entries = try await walkRootDirectory(volume: volume, fat: fat, visited: &visited)
+        var files: [RecoverableFile] = []
+        var missing: [MediaKey: RecoverableFile] = [:]
+        var seen: Set<MediaKey> = []
+        for var file in entries {
+            try Task.checkCancellation()
+            guard file.allocationStatus == .deleted else {
+                files.append(file)
+                continue
+            }
+            let key = MediaKey(file)
+            let available = freePrefix(file, volume: volume, fat: fat)
+            let original = file
+            file.size = available
+            var verified = available > 0
+            if let key {
+                if verified { verified = try await matchesHeader(file, kind: key.kind) }
+                if seen.insert(key).inserted && !verified {
+                    missing[key] = original
+                } else {
+                    missing[key] = nil
+                }
+            }
+            guard available > 0 else { continue }
+            if available < original.size {
+                file.signatureMatch = "Partial · free clusters only"
+            }
+            if !verified {
+                file.confidence = 0.2
+                file.recoveryQuality = .uncertain
+                file.signatureMatch = "Unverified file header"
+            }
+            files.append(file)
+        }
+        guard !missing.isEmpty else { return (files, nil) }
+        let matches = DeletedMatches(names: missing) { file in
+            freePrefix(file, volume: volume, fat: fat) == file.size
+        }
+        return (files, matches)
+    }
+
+    fileprivate struct MediaKey: Hashable, Sendable {
+        enum Kind { case jpeg, avi, mp4, mov }
+        let kind: Kind
+        let size: Int64
+
+        init?(_ file: RecoverableFile) {
+            size = file.size
+            switch (file.displayName as NSString).pathExtension.lowercased() {
+            case "jpg", "jpeg": kind = .jpeg
+            case "avi": kind = .avi
+            case "mp4", "m4v": kind = .mp4
+            case "mov": kind = .mov
+            default: return nil
+            }
+        }
+    }
+
+    struct DeletedMatches: Sendable {
+        fileprivate let names: [MediaKey: RecoverableFile]
+        fileprivate let isFree: @Sendable (RecoverableFile) -> Bool
+
+        func apply(to files: inout [RecoverableFile]) {
+            var candidates: [MediaKey: Int] = [:]
+            var seen: Set<MediaKey> = []
+            for index in files.indices {
+                if Task.isCancelled { return }
+                let file = files[index]
+                guard file.isCarved, let key = MediaKey(file), names[key] != nil,
+                      file.recoveryQuality == .high, isFree(file) else { continue }
+                candidates[key] = seen.insert(key).inserted ? index : nil
+            }
+            for (key, index) in candidates {
+                guard let name = names[key] else { continue }
+                files[index].displayName = name.displayName
+                files[index].originalPath = name.originalPath
+                files[index].modificationDate = name.modificationDate
+                files[index].signatureMatch = "Possible deleted name · type and size match"
+            }
+        }
+    }
+
+    private func freePrefix(_ file: RecoverableFile, volume: Volume, fat: [UInt8]) -> Int64 {
+        let clusterSize = Int64(volume.bytesPerCluster)
+        let start = file.byteOffset - volume.dataRegionByteOffset
+        guard start >= 0, start % clusterSize == 0 else { return 0 }
+        let limit = min(file.size, volume.dataEnd - file.byteOffset)
+        var length: Int64 = 0
+        var cluster = start / clusterSize + 2
+        while length < limit {
+            guard cluster < volume.fatType.firstReservedCluster, !Task.isCancelled,
+                  fatEntry(fat, cluster: UInt32(cluster), type: volume.fatType) == 0 else { break }
+            length += min(clusterSize, limit - length)
+            cluster += 1
+        }
+        return length
+    }
+
+    private func matchesHeader(_ file: RecoverableFile, kind: MediaKey.Kind) async throws -> Bool {
+        let count = Int(min(16, file.size))
+        let header: SecureData
+        do {
+            if let cache = reader as? CachingBlockReader {
+                header = try await cache.readProbe(at: file.byteOffset, count: count)
+            } else {
+                header = try await reader.read(at: file.byteOffset, count: count)
+            }
+        } catch {
+            try Task.checkCancellation()
+            return false
+        }
+        defer { header.wipe() }
+        return header.withUnsafeBytes { bytes in
+            switch kind {
+            case .jpeg:
+                return bytes.count >= 4 && bytes.starts(with: [0xFF, 0xD8, 0xFF])
+                    && SignatureFileCarver.jpegMarkerBytes.contains(bytes[3])
+            case .avi:
+                return bytes.count >= 12 && bytes.starts(with: "RIFF".utf8) && bytes[8..<12].elementsEqual("AVI ".utf8)
+            case .mov, .mp4:
+                guard bytes.count >= 12 else { return false }
+                let box = String(decoding: bytes[4..<8], as: UTF8.self)
+                let length = UInt32(bigEndian: bytes.loadUnaligned(as: UInt32.self))
+                if box == "ftyp" {
+                    guard length >= 16, bytes[8..<12].allSatisfy({ (0x20...0x7E).contains($0) }) else { return false }
+                    let brand = String(decoding: bytes[8..<12], as: UTF8.self)
+                    return SignatureFileCarver.isoBMFFType(brand: brand).fileType == .video
+                }
+                return (length == 0 || length == 1 || length >= 8) && ["moov", "mdat", "wide", "free"].contains(box)
+            }
+        }
     }
 
     // MARK: FAT type
@@ -64,6 +194,8 @@ public struct FAT32Parser: FilesystemParser {
             case .fat32: 0x0FFFFFF8
             }
         }
+
+        var firstReservedCluster: UInt32 { eocThreshold - 8 }
 
         var entryMask: UInt32 {
             switch self {
@@ -88,6 +220,8 @@ public struct FAT32Parser: FilesystemParser {
         let rootDirByteOffset: Int64
         let rootDirByteSize: Int
         let dataRegionByteOffset: Int64
+        let dataEnd: Int64
+        let activeFAT: Int
         let rootFirstCluster: UInt32
         let isFAT32: Bool
     }
@@ -153,6 +287,12 @@ public struct FAT32Parser: FilesystemParser {
 
         let fatType = determineFATType(b: b, isFAT32: isFAT32, clusterCount: clusterCount)
 
+        let flags = isFAT32 ? Int(readU16LE(b, at: 0x28)) : 0
+        let activeFAT = flags & 0x80 == 0 ? 0 : flags & 0x0F
+        guard clusterCount > 0, activeFAT < numFATs else {
+            throw RecoverDError.unsupportedFilesystem("Invalid FAT volume layout")
+        }
+        let dataEnd = min(await reader.totalSize, dataRegionByteOffset + Int64(clusterCount * bytesPerCluster))
         return Volume(
             fatType: fatType,
             bytesPerSector: bytesPerSector,
@@ -165,6 +305,8 @@ public struct FAT32Parser: FilesystemParser {
             rootDirByteOffset: rootDirByteOffset,
             rootDirByteSize: rootDirByteSize,
             dataRegionByteOffset: dataRegionByteOffset,
+            dataEnd: dataEnd,
+            activeFAT: activeFAT,
             rootFirstCluster: rootFirstCluster,
             isFAT32: isFAT32
         )
@@ -187,7 +329,10 @@ public struct FAT32Parser: FilesystemParser {
 
     private func readFAT(volume: Volume) async throws -> [UInt8] {
         let fatBytes = volume.fatSizeSectors * volume.bytesPerSector
-        let fatOffset = Int64(volume.reservedSectors) * Int64(volume.bytesPerSector)
+        let fatOffset = Int64(volume.reservedSectors * volume.bytesPerSector + volume.activeFAT * fatBytes)
+        guard fatOffset <= volume.dataEnd - Int64(fatBytes) else {
+            throw RecoverDError.unsupportedFilesystem("Truncated allocation table")
+        }
         let fat = try await reader.read(at: fatOffset, count: fatBytes)
         defer { fat.wipe() }
         return fat.withUnsafeBytes { Array($0) }
@@ -197,17 +342,17 @@ public struct FAT32Parser: FilesystemParser {
         switch type {
         case .fat12:
             let off = Int(cluster) * 3 / 2
-            guard off + 1 < fat.count else { return 0 }
+            guard off + 1 < fat.count else { return type.eocThreshold }
             let lo = UInt32(fat[off])
             let hi = UInt32(fat[off + 1])
             return (cluster & 1 == 0) ? (lo | ((hi & 0x0F) << 8)) : ((lo >> 4) | (hi << 4))
         case .fat16:
             let off = Int(cluster) * 2
-            guard off + 2 <= fat.count else { return 0 }
+            guard off + 2 <= fat.count else { return type.eocThreshold }
             return UInt32(readU16LE(fat, at: off))
         case .fat32:
             let off = Int(cluster) * 4
-            guard off + 4 <= fat.count else { return 0 }
+            guard off + 4 <= fat.count else { return type.eocThreshold }
             return readU32LE(fat, at: off) & type.entryMask
         }
     }
@@ -307,8 +452,7 @@ public struct FAT32Parser: FilesystemParser {
 
             let attrFlags = bytes[base + 0x0B]
             let isDirectory = (attrFlags & 0x10) != 0
-            let firstCluster = (UInt32(readU16LE(bytes, at: base + 0x14)) << 16)
-                | UInt32(readU16LE(bytes, at: base + 0x1A))
+            let firstCluster = entryCluster(bytes, at: base, volume: volume)
 
             if isDirectory {
                 let shortName = formatShortName(bytes: nameBytes, deleted: false,
@@ -348,12 +492,18 @@ public struct FAT32Parser: FilesystemParser {
         return results
     }
 
+    private func entryCluster(_ bytes: [UInt8], at base: Int, volume: Volume) -> UInt32 {
+        let low = UInt32(readU16LE(bytes, at: base + 0x1A))
+        guard volume.isFAT32 else { return low }
+        let high = UInt32(readU16LE(bytes, at: base + 0x14))
+        return ((high << 16) | low) & volume.fatType.entryMask
+    }
+
     private func processLiveFileEntry(
         bytes: [UInt8], at base: Int, pendingLFNs: [LFNEntry],
         parentPath: String, volume: Volume, fat: [UInt8]
     ) async throws -> RecoverableFile? {
-        let firstCluster = (UInt32(readU16LE(bytes, at: base + 0x14)) << 16)
-            | UInt32(readU16LE(bytes, at: base + 0x1A))
+        let firstCluster = entryCluster(bytes, at: base, volume: volume)
         let size = Int64(readU32LE(bytes, at: base + 0x1C))
         let ntCaseInfo = bytes[base + 0x0C]
         let writeTime = readU16LE(bytes, at: base + 0x16)
@@ -390,8 +540,7 @@ public struct FAT32Parser: FilesystemParser {
     ) async throws -> RecoverableFile? {
         let attr = bytes[base + 0x0B]
         let isDirectory = (attr & 0x10) != 0
-        let firstCluster = (UInt32(readU16LE(bytes, at: base + 0x14)) << 16)
-            | UInt32(readU16LE(bytes, at: base + 0x1A))
+        let firstCluster = entryCluster(bytes, at: base, volume: volume)
         let size = Int64(readU32LE(bytes, at: base + 0x1C))
         let writeTime = readU16LE(bytes, at: base + 0x16)
         let writeDate = readU16LE(bytes, at: base + 0x18)
@@ -406,9 +555,7 @@ public struct FAT32Parser: FilesystemParser {
 
         let path = parentPath.isEmpty ? name : "\(parentPath)/\(name)"
 
-        if isDirectory { return nil }
-
-        guard size > 0, firstCluster >= 2 else { return nil }
+        guard !isDirectory, !isVolumeLabel(attr), size > 0 else { return nil }
 
         return makeFile(
             name: path, size: size, firstCluster: firstCluster,
@@ -455,7 +602,6 @@ public struct FAT32Parser: FilesystemParser {
             deletionDate: deleted ? modified : nil,
             sourceDeviceID: deviceID,
             confidence: deleted ? 0.5 : 0.95,
-            signatureMatch: nil,
             extents: extents
         )
     }

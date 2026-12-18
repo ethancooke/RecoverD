@@ -134,6 +134,20 @@ struct ThumbnailTests {
         #expect(await source.bytes == 96 * 1024)
     }
 
+    @Test func damagedAVIHasNoPlayableTrackOrFrame() async {
+        var data = Data("RIFF....AVI ".utf8)
+        data.append(Data(repeating: 0, count: 512))
+        var video = file(0, data.count)
+        video.displayName = "damaged.AVI"
+        video.fileType = .video
+        let content = FileContentReader(file: video, source: ThumbnailSource(data))
+        let loader = InMemoryAssetLoader(contentReader: content, fileExtension: "AVI")
+        let asset = try? await loader.playableAsset()
+        #expect(asset == nil)
+        let still = try? await content.firstAVIFrame(pixels: 2048)
+        #expect(still == nil)
+    }
+
     @Test func cancelledRowsDoNotPoisonCacheAndClearStopsWork() async throws {
         let data = try jpeg(embedded: true)
         let source = ThumbnailSource(data, delay: .seconds(5))

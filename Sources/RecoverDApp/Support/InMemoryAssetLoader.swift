@@ -73,6 +73,23 @@ final class InMemoryAssetLoader: NSObject, AVAssetResourceLoaderDelegate, @unche
         return asset
     }
 
+    func playableAsset() async throws -> AVURLAsset {
+        let asset = makeAsset()
+        return try await withTaskCancellationHandler {
+            guard try await asset.load(.isPlayable) else { throw RecoverDError.invalidRange }
+            if fileExtension == "avi" {
+                let tracks = try await asset.loadTracks(withMediaType: .video)
+                for track in tracks {
+                    if try await track.load(.isDecodable) { return asset }
+                }
+                throw RecoverDError.invalidRange
+            }
+            return asset
+        } onCancel: {
+            asset.cancelLoading()
+        }
+    }
+
     // MARK: AVAssetResourceLoaderDelegate
 
     func resourceLoader(

@@ -119,6 +119,133 @@ struct FAT32ParserHermeticTests {
         }
     }
 
+    private func deletedImage(ext: String, cluster: UInt32 = 4, size: Int = 64) -> [UInt8] {
+        var image = makeFAT16Image()
+        var offset = 1024 + 5 * 32
+        appendShortEntry(at: &offset, into: &image, name: "PICTURE", ext: ext, attr: 0x20,
+                         firstCluster: cluster, fileSize: UInt32(size), deleted: true,
+                         timestamp: makeFATDate(), time: makeFATTime())
+        return image
+    }
+
+    private func deleted(_ image: [UInt8]) async throws -> RecoverableFile? {
+        let parser = FAT32Parser(reader: InMemoryBlockReader(image), deviceID: DeviceID("hermetic"))
+        return try await parser.parse().first { $0.allocationStatus == .deleted }
+    }
+
+    @Test func fat16IgnoresReservedHighWord() async throws {
+        let file = try #require(try await deleted(deletedImage(ext: "TXT", cluster: 0x10004)))
+        #expect(file.byteOffset == 2560)
+        #expect(file.confidence == 0.5)
+    }
+
+    @Test func validFAT32ClusterWithZeroLowWord() async throws {
+        let fatSectors = 513
+        let dataSector = 32 + 2 * fatSectors
+        let sectors = dataSector + 65536
+        var image = [UInt8](repeating: 0, count: sectors * 512)
+        image[0] = 0xEB
+        writeU16LE(&image, 0x0B, 512)
+        image[0x0D] = 1
+        writeU16LE(&image, 0x0E, 32)
+        image[0x10] = 2
+        writeU32LE(&image, 0x20, UInt32(sectors))
+        writeU32LE(&image, 0x24, UInt32(fatSectors))
+        writeU16LE(&image, 0x28, 0x81)
+        writeU32LE(&image, 0x2C, 2)
+        writeU16LE(&image, 510, 0xAA55)
+        writeU32LE(&image, 32 * 512 + 65536 * 4, 0x0FFFFFFF)
+        writeU32LE(&image, (32 + fatSectors) * 512 + 8, 0x0FFFFFFF)
+        var root = dataSector * 512
+        let jpeg = JPEGWalkerTests.baseJPEG
+        appendShortEntry(at: &root, into: &image, name: "PHOTO", ext: "JPG", attr: 0x20,
+                         firstCluster: 65536, fileSize: UInt32(jpeg.count), deleted: true,
+                         timestamp: makeFATDate(), time: makeFATTime())
+        let start = (dataSector + 65534) * 512
+        image.replaceSubrange(start..<(start + jpeg.count), with: jpeg)
+        let file = try #require(try await deleted(image))
+        #expect(file.byteOffset == Int64(start))
+        #expect(file.recoveryQuality == .partial)
+        #expect(file.signatureMatch == nil)
+    }
+
+    @Test func avoidsReallocatedAndMissingClusters() async throws {
+        for cluster: UInt32 in [0, 1, 2, 3, 19, 0xFFFF] {
+            let file = try await deleted(deletedImage(ext: "TXT", cluster: cluster))
+            #expect(file == nil)
+        }
+        var image = deletedImage(ext: "TXT", size: 1500)
+        writeU16LE(&image, 512 + 5 * 2, 0xFFFF)
+        let file = try #require(try await deleted(image))
+        #expect(file.size == 512)
+        #expect(file.recoveryQuality == .partial)
+        let bytes = try await readContent(of: file, from: InMemoryBlockReader(image))
+        defer { bytes.wipe() }
+        #expect(bytes.count == 512)
+        let clipped = try await deleted(deletedImage(ext: "TXT", cluster: 18, size: 2000))
+        #expect(clipped?.size == 512)
+    }
+
+    @Test func checksExpectedMediaHeader() async throws {
+        let fixtures: [(String, [UInt8])] = [
+            ("JPG", JPEGWalkerTests.baseJPEG),
+            ("AVI", Array("RIFF....AVI ".utf8)),
+            ("MP4", [0, 0, 0, 16] + Array("ftypisom".utf8)),
+            ("MOV", [0, 0, 0, 16] + Array("wide....".utf8))
+        ]
+        for (ext, bytes) in fixtures {
+            var image = deletedImage(ext: ext, size: bytes.count)
+            let wrong = try #require(try await deleted(image))
+            #expect(wrong.recoveryQuality == .uncertain)
+            image.replaceSubrange(2560..<(2560 + bytes.count), with: bytes)
+            let valid = try #require(try await deleted(image))
+            #expect(valid.recoveryQuality == .partial)
+        }
+    }
+
+    @Test func deepScanOnlyAssociatesUniqueFreeAlignedMedia() async throws {
+        let jpeg = JPEGWalkerTests.baseJPEG
+        for scenario in ["missing", "reused", "wrong", "duplicate", "ambiguous", "unaligned", "live", "size", "type"] {
+            let cluster: UInt32 = scenario == "wrong" ? 4 : (scenario == "reused" ? 2 : 0)
+            let size = jpeg.count + (scenario == "size" ? 1 : 0)
+            var image = deletedImage(ext: scenario == "type" ? "AVI" : "JPG", cluster: cluster, size: size)
+            let start = scenario == "unaligned" ? 3073 : 3072
+            image.replaceSubrange(start..<(start + jpeg.count), with: jpeg)
+            if scenario == "duplicate" {
+                image.replaceSubrange(3584..<(3584 + jpeg.count), with: jpeg)
+            }
+            if scenario == "ambiguous" {
+                var offset = 1024 + 6 * 32
+                appendShortEntry(at: &offset, into: &image, name: "OTHER", ext: "JPG", attr: 0x20,
+                                 firstCluster: 0, fileSize: UInt32(size), deleted: true,
+                                 timestamp: makeFATDate(), time: makeFATTime())
+            }
+            if scenario == "live" { writeU16LE(&image, 512 + 5 * 2, 0xFFFF) }
+            let source = InMemoryBlockReader(image)
+            let device = DeviceInfo(id: DeviceID("fat"), displayName: "FAT", bsdName: "", devicePath: "",
+                                    rawPath: "", totalSize: Int64(image.count), blockSize: 512,
+                                    isRemovable: true, isExternal: true)
+            let engine = ScanEngine()
+            await engine.startScan(device: device, mode: .deep, reader: source)
+            for await progress in await engine.subscribeProgress() {
+                if [.complete, .failed, .cancelled].contains(progress.phase) { break }
+            }
+            let result = await engine.snapshot()
+            #expect(result.errors.isEmpty)
+            let file = try #require(result.files.first { $0.isCarved && $0.byteOffset == start })
+            if ["missing", "reused", "wrong"].contains(scenario) {
+                #expect(file.displayName == "_ICTURE.JPG")
+                #expect(file.signatureMatch?.contains("Possible") == true)
+                let data = try await engine.readContent(for: file)
+                defer { data.wipe() }
+                #expect(data.withUnsafeBytes { $0.elementsEqual(jpeg) })
+            } else {
+                #expect(file.originalPath == nil)
+            }
+            await engine.clear()
+        }
+    }
+
     // MARK: Fixture builder
 
     /// Builds a minimal valid FAT16 image:

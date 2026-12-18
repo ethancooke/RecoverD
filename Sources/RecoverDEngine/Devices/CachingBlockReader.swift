@@ -36,6 +36,14 @@ public actor CachingBlockReader: RawBlockReader {
     public var totalSize: Int64 { get async { totalSizeBytes } }
     public var blockSize: Int { get async { deviceBlock } }
 
+    func readProbe(at offset: Int64, count: Int) async throws -> SecureData {
+        let start = offset / cacheBlock * cacheBlock
+        if blocks[start] != nil, offset - start + Int64(count) <= cacheBlock {
+            return try await read(at: offset, count: count)
+        }
+        return try await base.read(at: offset, count: count)
+    }
+
     public func read(at offset: Int64, count: Int) async throws -> SecureData {
         guard count > 0, offset >= 0, offset < totalSizeBytes else { return SecureData(data: Data()) }
         let want = Int(min(Int64(count), totalSizeBytes - offset))

@@ -153,10 +153,15 @@ public actor ScanEngine {
             if parser == nil {
                 parser = makeFilesystemParser(for: device, reader: reader)
             }
+            var deletedMatches: FAT32Parser.DeletedMatches?
             if let parser {
                 let parsed: [RecoverableFile]
                 do {
-                    parsed = try await parser.parse()
+                    if let fat = parser as? FAT32Parser {
+                        (parsed, deletedMatches) = try await fat.parseForScan()
+                    } else {
+                        parsed = try await parser.parse()
+                    }
                 } catch {
                     try Task.checkCancellation()
                     guard mode == .deep else { throw error }
@@ -179,7 +184,14 @@ public actor ScanEngine {
             }
 
             progress.phase = .finalizing
-            files = joinCarvedVideosWithDeletedEntries(files)
+            if mode == .deep {
+                if parser is FAT32Parser {
+                    deletedMatches?.apply(to: &files)
+                } else {
+                    files = joinCarvedVideosWithDeletedEntries(files)
+                }
+                try Task.checkCancellation()
+            }
             progress.bytesScanned = device.totalSize
             progress.phase = .complete
             finishedAt = Date()
@@ -517,7 +529,7 @@ public actor ScanEngine {
                   layout.size >= 8 else { continue }
             if !layout.indexed || !layout.media || layout.truncated {
                 result[index].confidence = min(result[index].confidence, 0.4)
-                result[index].recoveryQuality = layout.media ? .partial : .uncertain
+                result[index].recoveryQuality = layout.media && file.recoveryQuality != .uncertain ? .partial : .uncertain
             }
             if layout.repairable { result[index].repairHint = .mp4MissingMoov }
         }
