@@ -100,7 +100,9 @@ struct CameraRawCarverTests {
     @Test func x3fRequiresMatchingDirectoryPointer() async throws {
         var data = Array("FOVb".utf8) + word(0x20002) + Array(repeating: 0, count: 20)
         data += word(640) + word(480) + word(0)
-        data += Array("SECi".utf8) + word(0x20000) + word(2) + word(18) + word(8) + word(8) + word(0)
+        data += "SECi".utf8
+        data += word(0x20000) + word(2) + word(18)
+        data += word(8) + word(8) + word(0)
         data += jpeg
         while data.count % 4 != 0 { data.append(0) }
         let offset = data.count

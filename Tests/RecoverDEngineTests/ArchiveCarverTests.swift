@@ -14,7 +14,9 @@ struct ArchiveCarverTests {
     @Test func gifSkipsEmbeddedTrailerAndCountsAllFrames() async throws {
         let comment: [UInt8] = [0x21,0xFE,4,0x3B,0x3B,0x3B,0x3B,0]
         let control: [UInt8] = [0x21,0xF9,4,0,1,0,0,0]
-        let bytes = screen + comment + frame + control + frame + [0x3B]
+        var bytes = screen + comment + frame
+        bytes += control + frame
+        bytes.append(0x3B)
         let result = try await gif(bytes + bytes)
         #expect(result?.complete == true)
         #expect(result?.size == Int64(bytes.count))
@@ -26,7 +28,11 @@ struct ArchiveCarverTests {
     @Test func gifSubBlocksCrossWindow() async throws {
         let block = [UInt8(255)] + [UInt8](repeating: 0x3B, count: 255)
         let comment = Array(repeating: block, count: 257).flatMap { $0 }
-        let bytes = screen + [0x21,0xFE] + comment + [0] + frame + [0x3B]
+        var bytes = screen + [0x21,0xFE]
+        bytes += comment
+        bytes.append(0)
+        bytes += frame
+        bytes.append(0x3B)
         let result = try await gif(bytes)
         #expect(result?.size == Int64(bytes.count))
         #expect(result?.complete == true)
