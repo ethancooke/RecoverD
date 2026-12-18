@@ -109,43 +109,11 @@ struct ScanEngineTests {
         await engine.clear()
     }
 
-    @Test("Carve options gate best-guess and RAW formats")
-    func carveOptionsFilterFormats() async throws {
-        let size = 200_000
-        var bytes = [UInt8](repeating: 0, count: size)
-        let jpeg = 10_000   // core
-        bytes.replaceSubrange(jpeg..<jpeg + 4, with: [0xFF, 0xD8, 0xFF, 0xE0])
-        bytes.replaceSubrange(jpeg + 3000..<jpeg + 3002, with: [0xFF, 0xD9])
-        let gif = 50_000    // best-guess
-        bytes.replaceSubrange(gif..<gif + 4, with: [0x47, 0x49, 0x46, 0x38])
-        let tiff = 90_000   // raw — minimal valid IFD
-        bytes.replaceSubrange(tiff..<tiff + 4, with: [0x49, 0x49, 0x2A, 0x00])
-        bytes.replaceSubrange(tiff + 4..<tiff + 8, with: [0x08, 0x00, 0x00, 0x00])
-        bytes.replaceSubrange(tiff + 8..<tiff + 10, with: [0x01, 0x00])
-        bytes.replaceSubrange(tiff + 10..<tiff + 22,
-            with: [0x00, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00])
-
-        func offsets(_ options: CarveOptions) async -> Set<Int64> {
-            let reader = InMemoryBlockReader(bytes)
-            let device = DeviceInfo(
-                id: DeviceID("t"), displayName: "t", bsdName: "x", devicePath: "/x", rawPath: "/x",
-                totalSize: Int64(size), blockSize: 512, isRemovable: true, isExternal: true)
-            let engine = ScanEngine()
-            await engine.startScan(device: device, mode: .deep, reader: reader, options: options)
-            let stream = await engine.subscribeProgress()
-            for await u in stream where u.phase == .complete { break }
-            let result = Set(await engine.snapshot().files.map(\.byteOffset))
-            await engine.clear()
-            return result
-        }
-
-        let core = await offsets(CarveOptions())
-        #expect(core.contains(Int64(jpeg)))
-        #expect(!core.contains(Int64(gif)))    // best-guess skipped by default
-        #expect(!core.contains(Int64(tiff)))   // RAW skipped by default
-
-        #expect(await offsets(CarveOptions(tryHarder: true)).contains(Int64(gif)))
-        #expect(await offsets(CarveOptions(includeRAW: true)).contains(Int64(tiff)))
+    @Test func defaultDeepScanIncludesAllSignatureGroups() {
+        let carver = SignatureFileCarver()
+        #expect(carver.signatures(for: CarveOptions()).count == carver.signatures.count)
+        let core = carver.signatures(for: CarveOptions(tryHarder: false, includeRAW: false))
+        #expect(core.allSatisfy { $0.category == .core })
     }
 
     @Test("Fujifilm RAF is sized from its header directory, not the cap")
@@ -153,7 +121,7 @@ struct ScanEngineTests {
         let size = 200_000
         var bytes = [UInt8](repeating: 0, count: size)
         let off = 10_000
-        bytes.replaceSubrange(off..<off + 8, with: Array("FUJIFILM".utf8))
+        bytes.replaceSubrange(off..<off + 16, with: Array("FUJIFILMCCD-RAW ".utf8))
         func be32(_ at: Int, _ v: Int) {
             bytes[at] = UInt8((v >> 24) & 0xFF); bytes[at + 1] = UInt8((v >> 16) & 0xFF)
             bytes[at + 2] = UInt8((v >> 8) & 0xFF); bytes[at + 3] = UInt8(v & 0xFF)
@@ -162,6 +130,8 @@ struct ScanEngineTests {
         be32(off + 0x54, 200);  be32(off + 0x58, 500)
         be32(off + 0x5C, 700);  be32(off + 0x60, 100)
         be32(off + 0x64, 800);  be32(off + 0x68, 40_000)
+        bytes.replaceSubrange(off + 200..<off + 204, with: [0xFF, 0xD8, 0xFF, 0xE0])
+        bytes.replaceSubrange(off + 698..<off + 700, with: [0xFF, 0xD9])
         let expected = 800 + 40_000
 
         let reader = InMemoryBlockReader(bytes)
@@ -170,11 +140,13 @@ struct ScanEngineTests {
             totalSize: Int64(size), blockSize: 512, isRemovable: true, isExternal: true
         )
         let engine = ScanEngine()
-        await engine.startScan(device: device, mode: .deep, reader: reader, options: CarveOptions(includeRAW: true))
+        await engine.startScan(device: device, mode: .deep, reader: reader)
         let stream = await engine.subscribeProgress()
         for await update in stream where update.phase == .complete { break }
         let raf = try #require(await engine.snapshot().files.first { $0.byteOffset == Int64(off) })
         #expect(raf.fileType == .image)
+        #expect(raf.embeddedPreview == ByteRange(offset: 200, length: 500))
+        #expect(raf.recoveryQuality == .high)
         #expect(raf.size == Int64(expected)) // furthest offset+length, not the 256 MB cap
         await engine.clear()
     }
@@ -230,19 +202,16 @@ struct ScanEngineTests {
         let size = 200_000
         var bytes = [UInt8](repeating: 0, count: size)
 
-        // A minimal but valid little-endian TIFF: header → IFD at +8 with one entry, next=0.
         func writeValidTIFF(at o: Int) {
-            bytes.replaceSubrange(o..<o + 4, with: [0x49, 0x49, 0x2A, 0x00]) // II*\0
-            bytes.replaceSubrange(o + 4..<o + 8, with: [0x08, 0x00, 0x00, 0x00]) // IFD0 @ 8
-            bytes.replaceSubrange(o + 8..<o + 10, with: [0x01, 0x00]) // 1 entry
-            // tag 0x0100 (ImageWidth), type 3 (SHORT), count 1, value 100
-            bytes.replaceSubrange(o + 10..<o + 22,
-                with: [0x00, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00])
-            bytes.replaceSubrange(o + 22..<o + 26, with: [0x00, 0x00, 0x00, 0x00]) // next IFD = 0
+            bytes.replaceSubrange(o..<(o + 10), with: [73,73,42,0,8,0,0,0,4,0])
+            for (i, entry) in [(0,8), (1,8), (17,64), (23,64)].enumerated() {
+                let start = o + 10 + i * 12
+                bytes.replaceSubrange(start..<(start + 12), with: [UInt8(entry.0),1,4,0,1,0,0,0,UInt8(entry.1),0,0,0])
+            }
         }
 
         let valid = 20_000
-        writeValidTIFF(at: valid) // 26-byte TIFF
+        writeValidTIFF(at: valid)
 
         // Bare II*\0 with a zero IFD pointer — noise, must be rejected by IFD validation.
         let noise = 50_000
@@ -251,7 +220,7 @@ struct ScanEngineTests {
         // TIFF header embedded in JPEG EXIF (preceded by "Exif\0\0") — skipped before validation.
         let exifTiff = 80_000
         bytes.replaceSubrange(exifTiff - 6..<exifTiff, with: Array("Exif".utf8) + [0x00, 0x00])
-        bytes.replaceSubrange(exifTiff..<exifTiff + 4, with: [0x49, 0x49, 0x2A, 0x00])
+        writeValidTIFF(at: exifTiff)
 
         let reader = InMemoryBlockReader(bytes)
         let device = DeviceInfo(
@@ -259,14 +228,14 @@ struct ScanEngineTests {
             totalSize: Int64(size), blockSize: 512, isRemovable: true, isExternal: true
         )
         let engine = ScanEngine()
-        await engine.startScan(device: device, mode: .deep, reader: reader, options: CarveOptions(includeRAW: true))
+        await engine.startScan(device: device, mode: .deep, reader: reader)
         let stream = await engine.subscribeProgress()
         for await update in stream where update.phase == .complete { break }
         let files = await engine.snapshot().files
 
         let carved = try #require(files.first { $0.byteOffset == Int64(valid) })
         #expect(carved.fileType == .image)
-        #expect(carved.size == 26) // sized from the IFD, not the 128 MB cap
+        #expect(carved.size == 128) // sized from the IFD, not the 128 MB cap
         #expect(!files.contains { $0.byteOffset == Int64(noise) })   // invalid IFD rejected
         #expect(!files.contains { $0.byteOffset == Int64(exifTiff) }) // EXIF skipped
         await engine.clear()
@@ -288,9 +257,11 @@ struct ScanEngineTests {
         // Three MPEG pack headers in a row (as in a real stream) — only the first should carve.
         let mpegOffset = 60_000
         for k in 0..<3 {
-            bytes.replaceSubrange(mpegOffset + k * 2048..<mpegOffset + k * 2048 + 5,
-                with: [0x00, 0x00, 0x01, 0xBA, 0x44])
+            let packet: [UInt8] = [0,0,1,0xBA,0x21,0,1,0,1,0xC3,0x33,0x67,0,0,1,0xE0,7,0xEE,0x0F]
+            let pos = mpegOffset + k * 2048
+            bytes.replaceSubrange(pos..<(pos + packet.count), with: packet)
         }
+        bytes.replaceSubrange((mpegOffset + 6144)..<(mpegOffset + 6148), with: [0,0,1,0xB9])
 
         let reader = InMemoryBlockReader(bytes)
         let device = DeviceInfo(
@@ -298,7 +269,7 @@ struct ScanEngineTests {
             totalSize: Int64(size), blockSize: 512, isRemovable: true, isExternal: true
         )
         let engine = ScanEngine()
-        await engine.startScan(device: device, mode: .deep, reader: reader, options: CarveOptions(tryHarder: true))
+        await engine.startScan(device: device, mode: .deep, reader: reader)
         let stream = await engine.subscribeProgress()
         for await update in stream where update.phase == .complete { break }
         let files = await engine.snapshot().files
@@ -310,6 +281,7 @@ struct ScanEngineTests {
         // The three pack headers belong to one stream → exactly one MPEG file.
         let mpegFiles = files.filter { $0.signatureMatch == "MPEG video" }
         #expect(mpegFiles.count == 1)
+        #expect(mpegFiles.first?.size == 6148)
         #expect(mpegFiles.first?.byteOffset == Int64(mpegOffset))
         await engine.clear()
     }
@@ -375,6 +347,8 @@ struct ScanEngineTests {
         let withMoov = 20_000
         be32(withMoov, 24);       ascii(withMoov + 4, "ftyp"); ascii(withMoov + 8, "isom")
         be32(withMoov + 24, 40);  ascii(withMoov + 28, "moov")
+        be32(withMoov + 32, 16); ascii(withMoov + 36, "mvhd")
+        be32(withMoov + 48, 16); ascii(withMoov + 52, "trak")
         be32(withMoov + 64, 100); ascii(withMoov + 68, "mdat")
         // Without moov: ftyp(24) + mdat(100) — a fragment.
         let noMoov = 60_000
@@ -441,7 +415,7 @@ struct ScanEngineTests {
         await engine.clear()
     }
 
-    @Test("Parser-recovered MP4s are left alone when moov exists, bytes aren't ISO, or content is fragmented")
+    @Test("Index checks follow fragmented MP4 extents and leave intact or unrelated data alone")
     func verifyISOIndexLeavesHealthyAlone() async throws {
         let size = 200_000
         var bytes = [UInt8](repeating: 0, count: size)
@@ -457,6 +431,8 @@ struct ScanEngineTests {
         let intactAt = 60_000
         be32(intactAt, 24);       ascii(intactAt + 4, "ftyp"); ascii(intactAt + 8, "isom")
         be32(intactAt + 24, 40);  ascii(intactAt + 28, "moov")
+        be32(intactAt + 32, 16); ascii(intactAt + 36, "mvhd")
+        be32(intactAt + 48, 16); ascii(intactAt + 52, "trak")
         be32(intactAt + 64, 100); ascii(intactAt + 68, "mdat")
 
         // Not ISO bytes under an MP4 name: a RIFF header.
@@ -496,15 +472,16 @@ struct ScanEngineTests {
         let engine = ScanEngine()
         let verified = await engine.verifyISOIndexState(files, reader: InMemoryBlockReader(bytes))
         #expect(verified.count == 3)
-        for file in verified {
+        #expect(verified[2].repairHint == .mp4MissingMoov)
+        for file in verified.prefix(2) {
             #expect(file.repairHint == nil, "\(file.displayName) should not be flagged")
             #expect(file.confidence == 0.5)
-            #expect(!file.isLowConfidence)
+            #expect(file.recoveryQuality == .partial)
         }
         await engine.clear()
     }
 
-    @Test("Carved MP4s take the name of their deleted directory entry by size match")
+    @Test("Only unique exact size matches associate a deleted name with a carved MP4")
     func joinCarvedWithDeletedEntries() async throws {
         func deletedEntry(_ name: String, size: Int64, hint: RepairHint? = nil) -> RecoverableFile {
             RecoverableFile(id: FileID("fat:65536:\(name)"), displayName: name,
@@ -530,7 +507,15 @@ struct ScanEngineTests {
         ]
 
         let engine = ScanEngine()
-        let joined = engine.joinCarvedVideosWithDeletedEntries(files)
+        let ambiguous = engine.joinCarvedVideosWithDeletedEntries(files)
+        #expect(ambiguous[1].displayName == "recovered_5000.mp4")
+        var differentSizes = files
+        differentSizes[4].size = 133
+        let joined = engine.joinCarvedVideosWithDeletedEntries(differentSizes)
+        let near = engine.joinCarvedVideosWithDeletedEntries([files[0], differentSizes[4]])
+        #expect(near[1].displayName == "recovered_7000.mp4")
+        let duplicateNames = engine.joinCarvedVideosWithDeletedEntries([files[0], files[1], deletedEntry("B.MP4", size: 132)])
+        #expect(duplicateNames[1].displayName == "recovered_5000.mp4")
 
         #expect(try #require(joined.first { $0.id.rawValue == "carved:recovered_5000.mp4" }).displayName == "_WK.MP4")
         // A carved image never joins; a deleted entry that already has a repair hint is not

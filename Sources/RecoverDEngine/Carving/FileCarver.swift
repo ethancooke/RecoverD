@@ -21,24 +21,16 @@ public enum ContainerKind: Sendable, Hashable {
     case raf
 }
 
-/// Which scan tier a signature belongs to, so the UI can trade recall for precision/speed.
 public enum SignatureCategory: Sendable, Hashable {
-    /// Sized exactly and high-yield — always scanned.
     case core
-    /// Can't be sized exactly (no length field / end marker), so recovery is a best guess —
-    /// scanned only with "Try harder".
     case bestGuess
-    /// Camera RAW (and TIFF, which shares the magic) — scanned only when RAW is included.
     case raw
 }
 
-/// Carve options chosen in the UI before a deep scan.
 public struct CarveOptions: Sendable, Hashable {
-    /// Include `.bestGuess` formats (GIF/ZIP/MP3/FLAC/Ogg/MPEG) we can't size exactly.
     public var tryHarder: Bool
-    /// Include camera RAW + TIFF.
     public var includeRAW: Bool
-    public init(tryHarder: Bool = false, includeRAW: Bool = false) {
+    public init(tryHarder: Bool = true, includeRAW: Bool = true) {
         self.tryHarder = tryHarder
         self.includeRAW = includeRAW
     }
@@ -121,14 +113,10 @@ public struct SignatureFileCarver: FileCarver {
                           maxExpectedSize: 64 * 1024 * 1024,
                           footer: [0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82],
                           displayName: "PNG image"),
-            // GIF's trailer is a single `0x3B` byte — far too common to use as a reliable end
-            // marker — so this stays size-capped rather than footer-bounded.
             FileSignature(magic: [0x47, 0x49, 0x46, 0x38],
                           fileExtension: "gif", fileType: .image,
                           maxExpectedSize: 64 * 1024 * 1024,
                           category: .bestGuess, displayName: "GIF image"),
-            // TIFF (and most camera RAW: NEF/ARW/DNG/CR2/3FR/…), both byte orders. Size-capped —
-            // TIFF readers use the IFD offsets, so trailing bytes are ignored when opened.
             FileSignature(magic: [0x49, 0x49, 0x2A, 0x00],
                           fileExtension: "tiff", fileType: .image,
                           maxExpectedSize: 128 * 1024 * 1024,
@@ -137,9 +125,15 @@ public struct SignatureFileCarver: FileCarver {
                           fileExtension: "tiff", fileType: .image,
                           maxExpectedSize: 128 * 1024 * 1024,
                           container: .tiff, category: .raw, displayName: "TIFF/RAW image"),
-            // Camera RAW with distinctive magics (no EXIF-collision risk). ORF/RW2 are TIFF-based,
-            // so they go through the IFD sizer too (their "magic number" just isn't 42).
             FileSignature(magic: [0x49, 0x49, 0x52, 0x4F],            // "IIRO"
+                          fileExtension: "orf", fileType: .image,
+                          maxExpectedSize: 128 * 1024 * 1024,
+                          container: .tiff, category: .raw, displayName: "Olympus RAW"),
+            FileSignature(magic: [0x49, 0x49, 0x52, 0x53],
+                          fileExtension: "orf", fileType: .image,
+                          maxExpectedSize: 128 * 1024 * 1024,
+                          container: .tiff, category: .raw, displayName: "Olympus RAW"),
+            FileSignature(magic: [0x4D, 0x4D, 0x4F, 0x52],
                           fileExtension: "orf", fileType: .image,
                           maxExpectedSize: 128 * 1024 * 1024,
                           container: .tiff, category: .raw, displayName: "Olympus RAW"),
@@ -147,7 +141,7 @@ public struct SignatureFileCarver: FileCarver {
                           fileExtension: "rw2", fileType: .image,
                           maxExpectedSize: 128 * 1024 * 1024,
                           container: .tiff, category: .raw, displayName: "Panasonic RAW"),
-            FileSignature(magic: [0x46, 0x55, 0x4A, 0x49, 0x46, 0x49, 0x4C, 0x4D], // "FUJIFILM"
+            FileSignature(magic: Array("FUJIFILMCCD-RAW ".utf8),
                           fileExtension: "raf", fileType: .image,
                           maxExpectedSize: 256 * 1024 * 1024,
                           container: .raf, category: .raw, displayName: "Fujifilm RAW"),
@@ -177,7 +171,6 @@ public struct SignatureFileCarver: FileCarver {
                           maxExpectedSize: 256 * 1024 * 1024,
                           headerFollowSet: [0x02, 0x03, 0x04],
                           category: .bestGuess, displayName: "MP3 audio"),
-            // FLAC: the "fLaC" stream marker. No simple total-size field, so size-capped.
             FileSignature(magic: [0x66, 0x4C, 0x61, 0x43],
                           fileExtension: "flac", fileType: .audio,
                           maxExpectedSize: 1024 * 1024 * 1024,
@@ -211,8 +204,6 @@ public struct SignatureFileCarver: FileCarver {
         ]
     }
 
-    /// The signatures to scan for under the given options. `.core` is always included; `.bestGuess`
-    /// and `.raw` are opt-in.
     public func signatures(for options: CarveOptions) -> [FileSignature] {
         signatures.filter { sig in
             switch sig.category {
@@ -260,7 +251,7 @@ public struct SignatureFileCarver: FileCarver {
             sourceDeviceID: deviceID,
             // A hit whose end marker we actually found is far more likely to be a real file than
             // a bare magic match capped at the maximum size.
-            confidence: footerFound ? 0.85 : 0.5,
+            confidence: footerFound ? 0.85 : 0.25,
             signatureMatch: signature.displayName
         )
     }

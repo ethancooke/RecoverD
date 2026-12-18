@@ -81,7 +81,7 @@ struct FileTypeSnifferTests {
         #expect(FileTypeSniffer.detect(cr2)?.fileExtension == "cr2")
         // Distinct-magic RAWs.
         #expect(FileTypeSniffer.detect(Array("IIRO".utf8) + [UInt8](repeating: 0, count: 8))?.fileExtension == "orf")
-        #expect(FileTypeSniffer.detect(Array("FUJIFILM".utf8) + [UInt8](repeating: 0, count: 8))?.fileExtension == "raf")
+        #expect(FileTypeSniffer.detect(Array("FUJIFILMCCD-RAW ".utf8))?.fileExtension == "raf")
         // Canon CR3 via ISO-BMFF brand "crx ".
         let cr3: [UInt8] = [0, 0, 0, 0x18] + Array("ftypcrx ".utf8) + [UInt8](repeating: 0, count: 16)
         #expect(FileTypeSniffer.detect(cr3)?.fileExtension == "cr3")

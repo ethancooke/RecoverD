@@ -154,14 +154,7 @@ struct DevicePickerView: View {
                 modeButton(.quick, symbol: "bolt.fill",
                            detail: "Look for deleted entries on FAT, exFAT and NTFS volumes. A fast first step.")
                 modeButton(.deep, symbol: "magnifyingglass",
-                           detail: "Also search for file signatures. Takes longer, but can find files after formatting or corruption.")
-
-                if session.scanMode == .deep {
-                    Toggle("Include camera RAW", isOn: $session.includeRAWCarve)
-                        .help("Look for TIFF and camera RAW files. These can be large and may be incomplete.")
-                    Toggle("Include uncertain matches", isOn: $session.tryHarderCarve)
-                        .help("Try formats such as ZIP, GIF and MP3 whose exact size can be hard to recover.")
-                }
+                           detail: "Search for files after deletion, formatting or corruption. Includes camera RAW, videos, audio, documents and archives. Takes longer.")
 
                 if let device = session.selectedDevice {
                     Divider()

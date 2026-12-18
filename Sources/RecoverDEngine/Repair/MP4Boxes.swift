@@ -51,8 +51,10 @@ enum MP4BoxWalk {
     ) async throws -> [MP4Box] {
         var boxes: [MP4Box] = []
         var pos = start
-        while pos + 8 <= end, boxes.count < maxBoxes {
-            let header = try await reader.read(at: pos, count: 16)
+        guard start >= 0, end >= start else { return [] }
+        while end - pos >= 8, boxes.count < maxBoxes {
+            try Task.checkCancellation()
+            let header = try await reader.read(at: pos, count: Int(min(16, end - pos)))
             defer { header.wipe() }
             guard header.count >= 8 else { break }
             let raw = header.withUnsafeBytes { Array($0) }
@@ -60,6 +62,7 @@ enum MP4BoxWalk {
                   isPlausibleType(Array(raw[4..<8])),
                   let type = String(bytes: raw[4..<8], encoding: .ascii) else { break }
 
+            if pos != start && type == "ftyp" { break }
             var headerLength = 8
             var size = size32
             if size32 == 1 {
@@ -70,8 +73,8 @@ enum MP4BoxWalk {
                 size = end - pos
             }
 
-            var implausible = false
-            if size < Int64(headerLength) || pos + size > end {
+            var implausible = size32 == 0
+            if size < Int64(headerLength) || size > end - pos {
                 if type == "mdat" {
                     size = end - pos
                     implausible = true

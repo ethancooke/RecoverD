@@ -154,7 +154,15 @@ public actor ScanEngine {
                 parser = makeFilesystemParser(for: device, reader: reader)
             }
             if let parser {
-                let parsed = try await parser.parse()
+                let parsed: [RecoverableFile]
+                do {
+                    parsed = try await parser.parse()
+                } catch {
+                    try Task.checkCancellation()
+                    guard mode == .deep else { throw error }
+                    errors.append(ScanError(code: "filesystem", message: "Couldn’t read the file system. Results come from file signatures only."))
+                    parsed = []
+                }
                 try Task.checkCancellation()
                 let verified = await verifyISOIndexState(parsed, reader: reader)
                 try Task.checkCancellation()
@@ -190,7 +198,7 @@ public actor ScanEngine {
     }
 
     private func carve(device: DeviceInfo, baseReader: any RawBlockReader) async throws {
-        let carver = SignatureFileCarver()
+        let scanner = SignatureScanner(options: carveOptions)
         // Shared cache so the sequential scan and the forward-reading size resolvers don't fetch
         // the same regions off the device twice. If the caller already passed a session cache
         // (so previews can reuse the scan's reads), use it; otherwise make a carve-local one.
@@ -207,27 +215,8 @@ public actor ScanEngine {
         let chunkSize = 4 * 1024 * 1024
         let overlap = 64
         var offset: Int64 = 0
-        var seenOffsets: Set<Int64> = []
-        // Size cap for the ISO-BMFF box walk (falls back if the signature is ever removed).
-        let isoMaxSize = carver.signatures.first { $0.container == .isoBMFF }?.maxExpectedSize
-            ?? (16 * 1024 * 1024 * 1024)
-        let tiffMaxSize = carver.signatures.first { $0.container == .tiff }?.maxExpectedSize
-            ?? (128 * 1024 * 1024)
-        let ebmlMaxSize = carver.signatures.first { $0.container == .ebml }?.maxExpectedSize
-            ?? (8 * 1024 * 1024 * 1024)
-        let rafMaxSize = carver.signatures.first { $0.container == .raf }?.maxExpectedSize
-            ?? (256 * 1024 * 1024)
-        // MPEG program-stream pack headers recur at every pack, not just the file start, so once a
-        // stream is carved we skip pack hits inside its extent.
-        var mpegConsumedUntil: Int64 = 0
-
-        // First-byte dispatch: instead of scanning each chunk once per signature (~one pass per
-        // signature), iterate the buffer once and only test signatures whose magic could start at
-        // the current byte. Most bytes start no signature, so this is a large CPU win.
-        var signaturesByFirstByte = [[FileSignature]](repeating: [], count: 256)
-        for signature in carver.signatures(for: carveOptions) {
-            if let first = signature.magic.first { signaturesByFirstByte[Int(first)].append(signature) }
-        }
+        var consumed: [String: Int64] = [:]
+        var embeddedUntil: Int64 = 0
 
         // Pipeline: prefetch the next chunk (via the reader actor) while the current one is scanned
         // and sized, so the device isn't left idle waiting on the CPU.
@@ -256,201 +245,44 @@ public actor ScanEngine {
             let nextOffset = advanced < total ? advanced - Int64(overlap) : advanced
             pending = nextOffset < total ? readChunk(nextOffset) : nil
 
-            // First pass (synchronous, inside the secure buffer): collect confirmed magic hits.
-            // We can't resolve footer-bounded sizes here because that needs async reads, so we
-            // gather the validated offsets and size them after the buffer access closes.
-            let base = offset
-            let (hits, riffFiles, isoHits, tiffHits, ebmlHits, rafHits):
-                ([(signature: FileSignature, offset: Int64)], [RecoverableFile],
-                 [(start: Int64, brand: String)], [(start: Int64, ext: String, name: String)], [Int64], [Int64]) =
-            chunk.withUnsafeBytes { buf in
-                var found: [(FileSignature, Int64)] = []
-                var riff: [RecoverableFile] = []
-                var iso: [(start: Int64, brand: String)] = []
-                var tiff: [(start: Int64, ext: String, name: String)] = []
-                var ebml: [Int64] = []
-                var raf: [Int64] = []
-                var i = 0
-                while i < buf.count {
-                    let candidates = signaturesByFirstByte[Int(buf[i])]
-                    if candidates.isEmpty { i += 1; continue }
-                    let rel = i
-                    let absolute = base + Int64(rel)
-                    for signature in candidates {
-                        let magic = signature.magic
-                        guard rel + magic.count <= buf.count else { continue }
-                        var matched = true
-                        for j in 0..<magic.count where buf[rel + j] != magic[j] { matched = false; break }
-                        guard matched else { continue }
-
-                        // Self-describing container (RIFF): parse the header here to size + type it,
-                        // and drop hits whose form type we don't recognize (false positives).
-                        if signature.container == .riff {
-                            // Need the 12-byte header; if it spills past the chunk, the overlap retries.
-                            guard rel + 12 <= buf.count else { continue }
-                            guard seenOffsets.insert(absolute).inserted else { continue }
-                            if let file = parseRIFFFile(in: buf, at: rel, absolute: absolute,
-                                                        total: total, signature: signature,
-                                                        carver: carver, deviceID: device.id) {
-                                riff.append(file)
-                            }
-                            continue
-                        }
-
-                        // ISO-BMFF (MP4/MOV/M4A/HEIC): `ftyp` is 4 bytes into the file, so back up to
-                        // the box start. Validate the box size + a printable brand to reject random
-                        // "ftyp" bytes; the box chain is walked for the size in the async pass below.
-                        if signature.container == .isoBMFF {
-                            guard rel >= 4, rel + 8 <= buf.count else { continue }
-                            let start = absolute - 4
-                            guard seenOffsets.insert(start).inserted else { continue }
-                            let boxSize = (UInt32(buf[rel - 4]) << 24) | (UInt32(buf[rel - 3]) << 16)
-                                | (UInt32(buf[rel - 2]) << 8) | UInt32(buf[rel - 1])
-                            guard boxSize >= 12, boxSize <= 4096 else { continue }
-                            let brandBytes = [buf[rel + 4], buf[rel + 5], buf[rel + 6], buf[rel + 7]]
-                            guard brandBytes.allSatisfy({ $0 >= 0x20 && $0 <= 0x7E }),
-                                  let brand = String(bytes: brandBytes, encoding: .ascii) else { continue }
-                            iso.append((start, brand))
-                            continue
-                        }
-
-                        // TIFF / TIFF-based RAW. Skip the copy embedded in JPEG EXIF (preceded by
-                        // "Exif\0\0"), otherwise every photo would yield a bogus image. Label Canon
-                        // CR2 (little-endian TIFF with "CR" at offset 8). The IFDs are parsed in the
-                        // async pass below to size it and confirm it's a real TIFF (not noise).
-                        if signature.container == .tiff {
-                            if rel >= 6,
-                               buf[rel - 6] == 0x45, buf[rel - 5] == 0x78, buf[rel - 4] == 0x69,
-                               buf[rel - 3] == 0x66, buf[rel - 2] == 0x00, buf[rel - 1] == 0x00 {
-                                continue // embedded EXIF block, not a standalone file
-                            }
-                            guard seenOffsets.insert(absolute).inserted else { continue }
-                            var ext = signature.fileExtension, name = signature.displayName
-                            if signature.fileExtension == "tiff", rel + 10 <= buf.count,
-                               buf[rel + 8] == 0x43, buf[rel + 9] == 0x52 { // "CR" ⇒ Canon CR2
-                                ext = "cr2"; name = "Canon RAW"
-                            }
-                            tiff.append((absolute, ext, name))
-                            continue
-                        }
-
-                        // Matroska/WebM (EBML): the Segment size is parsed in the async pass below.
-                        if signature.container == .ebml {
-                            guard seenOffsets.insert(absolute).inserted else { continue }
-                            ebml.append(absolute)
-                            continue
-                        }
-
-                        // Fujifilm RAF: the header directory is parsed for the size below.
-                        if signature.container == .raf {
-                            guard seenOffsets.insert(absolute).inserted else { continue }
-                            raf.append(absolute)
-                            continue
-                        }
-
-                        // Validate the byte after the magic when the signature demands it. If the
-                        // magic lands at the very end of the chunk the follow byte isn't available
-                        // yet — skip without recording it so the next (overlapping) chunk retries.
-                        if let followSet = signature.headerFollowSet {
-                            let followIdx = rel + signature.magic.count
-                            guard followIdx < buf.count else { continue }
-                            guard followSet.contains(buf[followIdx]) else { continue }
-                        }
-                        if seenOffsets.insert(absolute).inserted {
-                            found.append((signature, absolute))
-                        }
-                    } // candidates
-                    i += 1
-                } // buffer scan
-                return (found, riff, iso, tiff, ebml, raf)
-            }
-            chunk.wipe()
-
-            for file in riffFiles {
-                files.append(file)
-                progress.filesFound = files.count
-            }
-
-            // TIFF/RAW: parse the IFDs to size it and confirm validity; drop noise hits.
-            for hit in tiffHits {
-                let cap = min(tiffMaxSize, total - hit.start)
-                let (size, valid) = try await resolveTIFFSize(start: hit.start, cap: cap, reader: reader)
+            defer { chunk.wipe() }
+            var cursor = offset == 0 ? 0 : overlap / 2
+            while true {
                 try Task.checkCancellation()
-                guard valid else { continue }
-                // RAW is always multi-MB; a tiny parsed size means we missed a vendor-specific
-                // raw-data tag, so keep the cap rather than truncate the recovery.
-                let resolved = (hit.ext != "tiff" && size < 1_000_000) ? cap : size
-                files.append(carver.makeContainerFile(
-                    fileExtension: hit.ext, fileType: .image, displayName: hit.name,
-                    offset: hit.start, size: resolved, confidence: 0.75, deviceID: device.id
-                ))
-                progress.filesFound = files.count
-            }
-
-            // Matroska/WebM: read the Segment size for the real length; reject non-EBML noise.
-            for start in ebmlHits {
-                let cap = min(ebmlMaxSize, total - start)
-                let (size, valid) = try await resolveEBMLSize(start: start, cap: cap, reader: reader)
-                try Task.checkCancellation()
-                guard valid else { continue }
-                files.append(carver.makeContainerFile(
-                    fileExtension: "mkv", fileType: .video, displayName: "Matroska/WebM video",
-                    offset: start, size: size, confidence: 0.8, deviceID: device.id
-                ))
-                progress.filesFound = files.count
-            }
-
-            // Fujifilm RAF: read the header directory for the real size.
-            for start in rafHits {
-                let cap = min(rafMaxSize, total - start)
-                let size = try await resolveRAFSize(start: start, cap: cap, reader: reader)
-                try Task.checkCancellation()
-                files.append(carver.makeContainerFile(
-                    fileExtension: "raf", fileType: .image, displayName: "Fujifilm RAW",
-                    offset: start, size: size, confidence: 0.8, deviceID: device.id
-                ))
-                progress.filesFound = files.count
-            }
-
-            // ISO-BMFF: walk the box chain to size each hit, then record it.
-            for hit in isoHits {
-                let cap = min(isoMaxSize, total - hit.start)
-                let (size, hasMoov) = try await walkISOBMFFSize(start: hit.start, cap: cap, reader: reader)
-                try Task.checkCancellation()
-                let form = SignatureFileCarver.isoBMFFType(brand: hit.brand)
-                var carvedFile = carver.makeContainerFile(
-                    fileExtension: form.fileExtension, fileType: form.fileType,
-                    displayName: form.displayName, offset: hit.start, size: size,
-                    // No moov ⇒ a fragment or false positive that can't play — flag it low.
-                    confidence: hasMoov ? 0.85 : 0.4, deviceID: device.id
-                )
-                if !hasMoov, form.fileType == .video {
-                    carvedFile.repairHint = .mp4MissingMoov
+                let hits = chunk.withUnsafeBytes {
+                    scanner.hits(in: $0, base: offset, total: total, overlap: overlap, device: device.id, cursor: &cursor)
                 }
-                files.append(carvedFile)
-                progress.filesFound = files.count
-            }
-
-            // Second pass: resolve each hit's real size by locating its footer, then record it.
-            for hit in hits {
-                let isMPEGPack = hit.signature.fileExtension == "mpg"
-                // Skip pack headers that fall inside an already-carved MPEG stream.
-                if isMPEGPack, hit.offset < mpegConsumedUntil { continue }
-
-                let (size, footerFound) = try await resolveCarvedSize(
-                    signature: hit.signature, start: hit.offset, total: total, reader: reader
-                )
-                try Task.checkCancellation()
-                if isMPEGPack { mpegConsumedUntil = hit.offset + size }
-
-                files.append(carver.makeFile(
-                    signature: hit.signature,
-                    offset: hit.offset,
-                    size: size,
-                    footerFound: footerFound,
-                    deviceID: device.id
-                ))
-                progress.filesFound = files.count
+                if hits.isEmpty { break }
+                for hit in hits {
+                    try Task.checkCancellation()
+                    while paused { try await Task.sleep(for: .milliseconds(150)) }
+                    let signature = scanner[hit]
+                    let ext = signature.fileExtension
+                    guard hit.offset >= consumed[ext, default: 0] else { continue }
+                    guard var file = try await resolve(hit, signature: signature, carver: scanner.carver,
+                                                       reader: reader, total: total, device: device.id) else { continue }
+                    try Task.checkCancellation()
+                    let end = hit.offset + file.size
+                    switch ext {
+                    case "zip", "mp3", "ogg", "flac", "mpg", "gif":
+                        consumed[ext] = end
+                    case "jpg":
+                        if end <= embeddedUntil {
+                            file.signatureMatch = "Embedded JPEG"
+                            file.recoveryQuality = .uncertain
+                            file.confidence = 0.4
+                        } else if file.recoveryQuality == .high {
+                            embeddedUntil = end
+                        }
+                    default:
+                        if file.recoveryQuality == .high,
+                           signature.category == .raw || (signature.container == .riff && file.fileType == .video) {
+                            embeddedUntil = max(embeddedUntil, end)
+                        }
+                    }
+                    files.append(file)
+                    progress.filesFound = files.count
+                }
             }
 
             progress.bytesScanned = min(total, advanced)
@@ -460,65 +292,86 @@ public actor ScanEngine {
         }
     }
 
-    /// Resolves the on-disk length of a carved file starting at `start`.
-    ///
-    /// When the signature has an end marker we scan forward (bounded by `maxExpectedSize`) for it
-    /// and size the file up to and including it. The scan reads through the source's `SecureData`
-    /// and wipes each window, so no recovered content lingers. If no marker is found within the
-    /// bound — or the signature has none — we fall back to the capped maximum so a real but
-    /// unterminated file is still recoverable (ImageIO and friends stop at the real end anyway).
-    ///
-    /// Returns `(size, footerFound)`.
-    private func resolveCarvedSize(
-        signature: FileSignature, start: Int64, total: Int64, reader: any RawBlockReader
-    ) async throws -> (Int64, Bool) {
-        let available = total - start
-        let capped = min(signature.maxExpectedSize, max(0, available))
-        guard capped > Int64(signature.magic.count) else { return (capped, false) }
-        let limit = start + capped
-
-        // JPEG: the trailer `FF D9` also terminates the embedded EXIF thumbnail, so the *first*
-        // one would truncate the photo. Try a length-validated segment walk first — immune to
-        // marker-lookalike bytes inside APP-segment payloads (maker notes, XMP, IRB) — then the
-        // depth-counting fallback, then the cap.
-        if signature.footer == [0xFF, 0xD9] {
-            var end: Int64? = try await JPEGSegmentWalker.walkEnd(start: start, limit: limit, reader: reader)
-            if end == nil {
-                end = try await findJPEGEnd(start: start, limit: limit, reader: reader)
-            }
-            if let end { return (min(end - start, capped), true) }
-            return (capped, false)
+    private func resolve(_ hit: SignatureScanner.Hit, signature: FileSignature, carver: SignatureFileCarver,
+                         reader: any RawBlockReader, total: Int64, device: DeviceID) async throws -> RecoverableFile? {
+        let start = hit.offset
+        let cap = min(signature.maxExpectedSize, total - start)
+        guard cap > 0 else { return nil }
+        let ext = signature.fileExtension
+        func candidate(_ size: Int64, _ quality: RecoveryQuality, suffix: String? = nil,
+                       name: String? = nil, type: RecoverableFileType? = nil) -> RecoverableFile? {
+            guard size > 0, size <= cap else { return nil }
+            var file = carver.makeContainerFile(
+                fileExtension: suffix ?? ext, fileType: type ?? signature.fileType,
+                displayName: name ?? signature.displayName, offset: start, size: size,
+                confidence: quality == .high ? 0.85 : (quality == .partial ? 0.4 : 0.25), deviceID: device
+            )
+            file.recoveryQuality = quality
+            return file
         }
 
-        guard let footer = signature.footer else { return (capped, false) }
-        if let end = try await findFirstFooter(
-            footer: footer, from: start + Int64(signature.magic.count), limit: limit, reader: reader
-        ) {
-            return (min(end - start, capped), true)
-        }
-        return (capped, false)
-    }
-
-    /// Sizes a Fujifilm RAF from its header directory: three big-endian (offset, length) pairs at
-    /// fixed positions point to the embedded JPEG, the CFA header, and the raw CFA data. The file
-    /// ends at the furthest of those. Falls back to the cap if the directory looks implausible.
-    private func resolveRAFSize(start: Int64, cap: Int64, reader: any RawBlockReader) async throws -> Int64 {
-        let header = try await reader.read(at: start, count: 108)
-        defer { header.wipe() }
-        let end: Int64? = header.withUnsafeBytes { buf -> Int64? in
-            guard buf.count >= 108 else { return nil }
-            func be32(_ i: Int) -> Int64 {
-                Int64(buf[i]) << 24 | Int64(buf[i + 1]) << 16 | Int64(buf[i + 2]) << 8 | Int64(buf[i + 3])
+        if var file = hit.riff {
+            if file.fileType == .video {
+                let resolved = try await AVIRecovery.size(of: file, total: total, reader: reader)
+                file.size = resolved.size
+                if resolved.partial { file.recoveryQuality = .partial }
             }
-            // (offset, length) at 0x54/0x58 (JPEG), 0x5C/0x60 (CFA header), 0x64/0x68 (CFA data).
-            var furthest: Int64 = 0
-            for (off, len) in [(0x54, 0x58), (0x5C, 0x60), (0x64, 0x68)] {
-                let o = be32(off), l = be32(len)
-                if o > 0, l > 0, o + l <= cap { furthest = max(furthest, o + l) }
-            }
-            return furthest > 0 ? furthest : nil
+            return file
         }
-        return end ?? cap
+        if let brand = hit.brand {
+            let layout = try await movieLayout(start: start, cap: cap, reader: reader)
+            let form = SignatureFileCarver.isoBMFFType(brand: brand)
+            let indexed = layout.indexed || (form.fileType == .image && layout.metadata)
+            let quality: RecoveryQuality = !layout.media ? .uncertain : (indexed && !layout.truncated ? .high : .partial)
+            var file = candidate(layout.size, quality, suffix: form.fileExtension, name: form.displayName, type: form.fileType)
+            if layout.repairable && form.fileType == .video { file?.repairHint = .mp4MissingMoov }
+            return file
+        }
+        if signature.category == .raw {
+            guard let raw = try await CameraRawCarver.resolve(extension: ext, start: start, cap: cap, reader: reader)
+            else { return nil }
+            var file = candidate(raw.size, raw.complete ? .high : .partial, suffix: raw.ext, name: raw.name)
+            file?.embeddedPreview = raw.preview
+            return file
+        }
+        if signature.container == .ebml {
+            let result = try await resolveEBMLSize(start: start, cap: cap, reader: reader)
+            guard result.valid else { return nil }
+            return candidate(result.size, result.complete ? .high : .uncertain)
+        }
+        let match: (size: Int64, complete: Bool)?
+        switch ext {
+        case "mp3", "flac", "ogg":
+            match = try await AudioCarver.resolve(extension: ext, start: start, cap: cap, reader: reader)
+        case "gif":
+            match = try await ArchiveCarver.resolve(extension: ext, start: start, cap: cap, reader: reader)
+        case "zip":
+            guard let zip = try await ArchiveCarver.resolveZIP(start: start, cap: cap, reader: reader) else { return nil }
+            if let subtype = zip.subtype {
+                let names = ["docx": "Word document", "xlsx": "Excel spreadsheet", "pptx": "PowerPoint presentation"]
+                return candidate(zip.size, zip.complete ? .high : .partial, suffix: subtype, name: names[subtype], type: .document)
+            }
+            match = (zip.size, zip.complete)
+        case "mpg":
+            match = try await MPEGProgramCarver.resolve(start: start, cap: cap, reader: reader)
+        case "jpg":
+            if let jpeg = try await JPEGSegmentWalker.inspect(start: start, limit: start + cap, reader: reader) {
+                return candidate(jpeg.end - start, jpeg.complete ? .high : .partial)
+            }
+            if let end = try await findJPEGEnd(start: start, limit: start + cap, reader: reader) {
+                return candidate(end - start, .partial)
+            }
+            return candidate(cap, .uncertain)
+        default:
+            if let footer = signature.footer,
+               let end = try await findFirstFooter(footer: footer, from: start + Int64(signature.magic.count),
+                                                   limit: start + cap, reader: reader) {
+                return candidate(end - start, .high)
+            }
+            return candidate(cap, .uncertain)
+        }
+        guard let match else { return nil }
+        return candidate(match.size, match.complete ? .high : .partial)
     }
 
     /// Sizes a Matroska/WebM file from its EBML structure: skip the EBML header element, then read
@@ -526,7 +379,7 @@ public actor ScanEngine {
     /// `valid == false` for a non-EBML match (no Segment where expected) so noise is rejected; a
     /// Segment with an unknown (streaming) size falls back to the cap.
     private func resolveEBMLSize(start: Int64, cap: Int64, reader: any RawBlockReader) async throws
-        -> (size: Int64, valid: Bool) {
+        -> (size: Int64, valid: Bool, complete: Bool) {
         // Decode an EBML variable-length integer at `a[i]`: the leading-zero count of the first
         // byte gives the length; the value is the remaining bits. Returns (value, length); a value
         // of nil means "unknown size" (all data bits set).
@@ -553,17 +406,17 @@ public actor ScanEngine {
         // EBML header element: ID (4 bytes: 1A 45 DF A3) + size VINT + data.
         let head = try await bytes(start, 16)
         guard head.count >= 6, head[0] == 0x1A, head[1] == 0x45, head[2] == 0xDF, head[3] == 0xA3,
-              let hsize = vint(head, 4), let headerData = hsize.value else { return (cap, false) }
+              let hsize = vint(head, 4), let headerData = hsize.value else { return (cap, false, false) }
         let segPos = start + 4 + Int64(hsize.length) + headerData
-        guard segPos >= start, segPos < start + cap else { return (cap, false) }
+        guard segPos >= start, segPos < start + cap else { return (cap, false, false) }
 
         // Segment element: ID (4 bytes: 18 53 80 67) + size VINT + content.
         let seg = try await bytes(segPos, 16)
         guard seg.count >= 6, seg[0] == 0x18, seg[1] == 0x53, seg[2] == 0x80, seg[3] == 0x67,
-              let ssize = vint(seg, 4) else { return (cap, false) }
-        guard let segContent = ssize.value else { return (cap, true) } // unknown/streaming → cap
+              let ssize = vint(seg, 4) else { return (cap, false, false) }
+        guard let segContent = ssize.value else { return (cap, true, false) } // unknown/streaming → cap
         let total = (segPos - start) + 4 + Int64(ssize.length) + segContent
-        return (min(max(total, 8), cap), true)
+        return (min(max(total, 8), cap), true, total <= cap)
     }
 
     /// Scans for the outer JPEG `FF D9`, counting nested `FF D8 … FF D9` pairs (EXIF thumbnails)
@@ -606,57 +459,48 @@ public actor ScanEngine {
         return nil
     }
 
-    /// Walks the top-level ISO-BMFF box chain from `start`, summing box sizes until it meets a
-    /// 4-byte type that isn't a known box (the end of the file) or hits the size `cap`. Each step
-    /// reads only a 16-byte box header and jumps over the (possibly huge) payload, so it's a few
-    /// small reads per file. Returns the file length.
-    /// Returns the file length and whether a `moov` box was seen. A playable MP4/MOV must have a
-    /// `moov` (its sample tables); its absence means an `mdat`-only fragment or a false positive —
-    /// useful as a confidence signal.
-    private func walkISOBMFFSize(start: Int64, cap: Int64, reader: any RawBlockReader) async throws
-        -> (size: Int64, hasMoov: Bool) {
-        let known: Set<String> = ["ftyp", "moov", "mdat", "free", "skip", "wide", "uuid", "meta",
-                                  "mfra", "moof", "sidx", "styp", "pdin", "pnot", "udta"]
-        let limit = start + cap
-        var pos = start
-        var hasMoov = false
-        while pos < limit {
-            let header = try await reader.read(at: pos, count: 16)
-            if header.count < 8 { header.wipe(); break }
-            let parsed: (size: Int64, type: String)? = header.withUnsafeBytes { buf in
-                let size32 = (UInt32(buf[0]) << 24) | (UInt32(buf[1]) << 16)
-                    | (UInt32(buf[2]) << 8) | UInt32(buf[3])
-                let type = String(bytes: [buf[4], buf[5], buf[6], buf[7]], encoding: .ascii) ?? ""
-                guard known.contains(type) else { return nil } // not a box → end of file
-                let boxSize: Int64
-                if size32 == 1 {
-                    guard buf.count >= 16 else { return nil }
-                    var large: UInt64 = 0
-                    for i in 8..<16 { large = (large << 8) | UInt64(buf[i]) }
-                    boxSize = Int64(bitPattern: large)
-                } else if size32 == 0 {
-                    boxSize = limit - pos // box runs to EOF
-                } else {
-                    boxSize = Int64(size32)
-                }
-                return (boxSize, type)
-            }
-            header.wipe()
-            guard let parsed, parsed.size >= 8 else { break }
-            if parsed.type == "moov" { hasMoov = true }
-            pos += parsed.size
-        }
-        return (min(max(pos - start, 0), cap), hasMoov)
+    private struct MovieLayout {
+        var size: Int64 = 0
+        var indexed = false
+        var metadata = false
+        var media = false
+        var truncated = false
+        var fragmented = false
+
+        var repairable: Bool { media && !indexed && !fragmented }
     }
 
-    /// Post-checks parser-recovered ISO-BMFF videos (MP4/MOV/M4V) for a missing `moov` index.
-    ///
-    /// A deleted FAT/exFAT entry can name an MP4 whose tail — where most recorders write the
-    /// index — was never written or got overwritten after deletion. Such a file parses as a
-    /// normal metadata entry but can't play, and unlike a carve it carries no moov signal.
-    /// Only files whose content is contiguous (`extents` nil or single-run) are checked: the box
-    /// walk needs a linear byte range. Anything that doesn't walk as ISO boxes is left untouched,
-    /// so AVI/garbage/named-wrong files are unaffected.
+    private nonisolated func movieLayout(start: Int64, cap: Int64, reader: any RawBlockReader) async throws -> MovieLayout {
+        let known: Set<String> = ["ftyp", "moov", "mdat", "free", "skip", "wide", "uuid", "meta",
+                                  "mfra", "moof", "sidx", "styp", "pdin", "pnot", "udta", "emsg", "prft"]
+        var layout = MovieLayout()
+        guard start >= 0, cap > 0, cap <= Int64.max - start else { return layout }
+        let end = start + cap
+        var pos = start
+        while end - pos >= 8 {
+            try Task.checkCancellation()
+            guard let box = try await MP4BoxWalk.topLevelBoxes(from: pos, to: end, reader: reader, maxBoxes: 1).first,
+                  known.contains(box.type), pos == start || box.type != "ftyp" else { break }
+            switch box.type {
+            case "moov":
+                let children = try await MP4BoxWalk.topLevelBoxes(from: box.payloadStart, to: box.payloadEnd,
+                                                                  reader: reader)
+                layout.indexed = children.contains { $0.type == "mvhd" } && children.contains { $0.type == "trak" }
+            case "mdat":
+                layout.media = layout.media || box.payloadEnd > box.payloadStart
+                layout.truncated = layout.truncated || box.sizeWasImplausible
+            case "meta":
+                layout.metadata = box.size >= 12
+            case "moof":
+                layout.fragmented = true
+            default: break
+            }
+            pos = box.payloadEnd
+        }
+        layout.size = pos - start
+        return layout
+    }
+
     nonisolated func verifyISOIndexState(
         _ input: [RecoverableFile], reader: any RawBlockReader
     ) async -> [RecoverableFile] {
@@ -667,160 +511,43 @@ public actor ScanEngine {
             let file = result[index]
             guard file.fileType == .video,
                   isoExtensions.contains((file.displayName as NSString).pathExtension.lowercased()),
-                  file.byteOffset >= 0, file.size > 16,
-                  isLinearContent(of: file) else { continue }
-            guard let (walked, hasMoov) = try? await walkISOBMFFSize(
-                start: file.byteOffset, cap: file.size, reader: reader
-            ), walked >= 8 else { continue }
-            if !hasMoov {
+                  file.byteOffset >= 0, file.size > 16 else { continue }
+            let content = FileContentReader(file: file, source: reader)
+            guard let layout = try? await movieLayout(start: 0, cap: file.size, reader: content),
+                  layout.size >= 8 else { continue }
+            if !layout.indexed || !layout.media || layout.truncated {
                 result[index].confidence = min(result[index].confidence, 0.4)
-                result[index].repairHint = .mp4MissingMoov
+                result[index].recoveryQuality = layout.media ? .partial : .uncertain
             }
+            if layout.repairable { result[index].repairHint = .mp4MissingMoov }
         }
         return result
     }
 
-    /// Renames carved MP4/MOV/M4V results to the deleted directory entry they belong to,
-    /// matched by size. A deleted entry whose cluster pointer was zeroed on deletion points at
-    /// the wrong data, so it carries no repair hint even when the moov walk fails — but the
-    /// deep carve found the real content by signature. Joining them gives the carved copy the
-    /// file's true name (and timestamps), so "_WK.MP4" appears with a repair wrench on the data
-    /// that is actually recoverable. Deleted entries that already have a repair hint are left
-    /// alone: their own position is verified, so renaming their twin would only add noise.
     nonisolated func joinCarvedVideosWithDeletedEntries(_ input: [RecoverableFile]) -> [RecoverableFile] {
-        let isoExtensions: Set<String> = ["mp4", "mov", "m4v"]
-        let deletedEntries = input.enumerated().filter { entry in
-            entry.element.allocationStatus == .deleted
-                && entry.element.repairHint == nil
-                && isoExtensions.contains((entry.element.displayName as NSString).pathExtension.lowercased())
-        }
-        var used = Set<Int>()
-        var result = input
-        for index in result.indices {
-            let file = result[index]
-            guard file.isCarved, file.fileType == .video,
-                  isoExtensions.contains((file.displayName as NSString).pathExtension.lowercased()) else { continue }
-            let exact = deletedEntries.first { !used.contains($0.offset) && $0.element.size == file.size }
-            let near = exact ?? deletedEntries.first {
-                !used.contains($0.offset) && abs($0.element.size - file.size) <= 4096
+        let extensions: Set<String> = ["mp4", "mov", "m4v"]
+        var names: [Int64: [Int]] = [:]
+        var candidates: [Int64: [Int]] = [:]
+        for (index, file) in input.enumerated() {
+            guard file.size > 0, file.fileType == .video,
+                  extensions.contains((file.displayName as NSString).pathExtension.lowercased()) else { continue }
+            if file.allocationStatus == .deleted && file.repairHint == nil {
+                names[file.size, default: []].append(index)
+            } else if file.isCarved {
+                candidates[file.size, default: []].append(index)
             }
-            guard let match = exact ?? near else { continue }
-            used.insert(match.offset)
-            result[index].displayName = match.element.displayName
-            result[index].originalPath = match.element.originalPath
-            result[index].creationDate = match.element.creationDate
-            result[index].modificationDate = match.element.modificationDate
+        }
+        var result = input
+        for (size, indices) in candidates {
+            guard indices.count == 1, let entries = names[size], entries.count == 1 else { continue }
+            let index = indices[0]
+            let match = input[entries[0]]
+            result[index].displayName = match.displayName
+            result[index].originalPath = match.originalPath
+            result[index].creationDate = match.creationDate
+            result[index].modificationDate = match.modificationDate
         }
         return result
-    }
-
-    private nonisolated func isLinearContent(of file: RecoverableFile) -> Bool {
-        guard let extents = file.extents, !extents.isEmpty else { return true }
-        guard extents[0].offset == file.byteOffset else { return false }
-        return zip(extents, extents.dropFirst()).allSatisfy {
-            $0.1.offset == $0.0.offset + $0.0.length
-        }
-    }
-
-    /// Parses the TIFF IFD chain (and SubIFDs) from `start` to find the file's real end and confirm
-    /// it's a genuine TIFF — a random `II*\0`/`MM\0*` match yields an implausible IFD and is
-    /// rejected (`valid == false`). Sizing follows the strip/tile offset+bytecount tags. Bounded by
-    /// `cap`; on anything unparseable it returns `(cap, valid)` so a real-but-odd file isn't lost.
-    private func resolveTIFFSize(start: Int64, cap: Int64, reader: any RawBlockReader) async throws
-        -> (size: Int64, valid: Bool) {
-        func bytes(_ at: Int64, _ n: Int) async throws -> [UInt8] {
-            guard n > 0, at >= start, at < start + cap else { return [] }
-            let d = try await reader.read(at: at, count: n)
-            defer { d.wipe() }
-            return d.withUnsafeBytes { Array($0) }
-        }
-        let header = try await bytes(start, 8)
-        guard header.count >= 8 else { return (cap, false) }
-        let be: Bool
-        if header[0] == 0x4D, header[1] == 0x4D { be = true }
-        else if header[0] == 0x49, header[1] == 0x49 { be = false }
-        else { return (cap, false) }
-        func u16(_ a: [UInt8], _ i: Int) -> Int {
-            guard i + 2 <= a.count else { return -1 }
-            return be ? (Int(a[i]) << 8 | Int(a[i + 1])) : (Int(a[i + 1]) << 8 | Int(a[i]))
-        }
-        func u32(_ a: [UInt8], _ i: Int) -> Int64 {
-            guard i + 4 <= a.count else { return -1 }
-            return be ? (Int64(a[i]) << 24 | Int64(a[i + 1]) << 16 | Int64(a[i + 2]) << 8 | Int64(a[i + 3]))
-                      : (Int64(a[i + 3]) << 24 | Int64(a[i + 2]) << 16 | Int64(a[i + 1]) << 8 | Int64(a[i]))
-        }
-        // Not checking the magic number here: classic TIFF is 42, but TIFF-based RAW use their own
-        // (ORF "RO", RW2 0x55, …). The 4-byte signature already identified the format, and the IFD
-        // structure validation below is what rejects random II*/MM* matches.
-
-        var maxEnd: Int64 = 8
-        var queue: [Int64] = [u32(header, 4)]
-        var visited = Set<Int64>()
-        var validIFD = false
-        var guardCount = 0
-
-        while let ifdOff = queue.popLast(), guardCount < 64 {
-            guardCount += 1
-            guard ifdOff >= 8, ifdOff + 2 <= cap, visited.insert(ifdOff).inserted else { continue }
-            let cnt = try await bytes(start + ifdOff, 2)
-            let n = u16(cnt, 0)
-            guard n >= 1, n <= 4096 else { continue } // implausible entry count ⇒ not a real IFD
-            let body = try await bytes(start + ifdOff + 2, n * 12 + 4)
-            guard body.count >= n * 12 else { continue }
-            validIFD = true
-            maxEnd = max(maxEnd, ifdOff + 2 + Int64(n) * 12 + 4)
-
-            var stripOffsets: [Int64] = []
-            var stripCounts: [Int64] = []
-            var pending: [(tag: Int, type: Int, count: Int, at: Int64)] = []
-
-            func decode(tag: Int, values: [Int64]) {
-                switch tag {
-                case 273, 324: stripOffsets = values            // Strip/TileOffsets
-                case 279, 325: stripCounts = values             // Strip/TileByteCounts
-                case 330: queue.append(contentsOf: values)      // SubIFDs
-                default: break
-                }
-            }
-
-            for e in 0..<n {
-                let o = e * 12
-                let type = u16(body, o + 2), count = Int(u32(body, o + 4))
-                let ts = tiffTypeSize(type)
-                guard ts > 0, count > 0, count <= 1 << 24 else { continue }
-                let dataBytes = Int64(count) * Int64(ts)
-                // Any field whose value doesn't fit in the 4-byte entry is stored out-of-line and
-                // occupies file space — count it toward the end (covers the strip arrays, ColorMap,
-                // ASCII tags, etc., which sips and cameras place after the image data).
-                if dataBytes > 4 { maxEnd = max(maxEnd, u32(body, o + 8) + dataBytes) }
-
-                let tag = u16(body, o)
-                guard tag == 273 || tag == 324 || tag == 279 || tag == 325 || tag == 330 else { continue }
-                if dataBytes <= 4 {
-                    let values = (0..<count).map { k -> Int64 in
-                        ts == 2 ? Int64(u16(body, o + 8 + k * 2)) : u32(body, o + 8 + k * 4)
-                    }
-                    decode(tag: tag, values: values)
-                } else {
-                    pending.append((tag, type, count, start + u32(body, o + 8)))
-                }
-            }
-            if u32(body, n * 12) != 0 { queue.append(u32(body, n * 12)) } // next IFD
-
-            for p in pending {
-                let arr = try await bytes(p.at, min(p.count * tiffTypeSize(p.type), 1 << 20))
-                let have = arr.count / tiffTypeSize(p.type)
-                let values = (0..<min(p.count, have)).map { k -> Int64 in
-                    tiffTypeSize(p.type) == 2 ? Int64(u16(arr, k * 2)) : u32(arr, k * 4)
-                }
-                decode(tag: p.tag, values: values)
-            }
-            for i in 0..<min(stripOffsets.count, stripCounts.count) {
-                maxEnd = max(maxEnd, stripOffsets[i] + stripCounts[i])
-            }
-        }
-        guard validIFD else { return (cap, false) }
-        return (min(max(maxEnd, 8), cap), true)
     }
 
     /// Scans forward for the first occurrence of `footer`, returning the absolute offset just past
@@ -842,40 +569,6 @@ public actor ScanEngine {
             pos += Int64(max(1, n - (footer.count - 1)))
         }
         return nil
-    }
-}
-
-/// Parses a RIFF header at `rel` within `buf` (which must hold at least `rel + 12` bytes) into a
-/// `RecoverableFile`, or returns nil if the form type isn't recognized (a false positive). The
-/// file is sized from the RIFF payload-size field when that value is sane, otherwise capped.
-private func parseRIFFFile(in buf: UnsafeRawBufferPointer, at rel: Int, absolute: Int64,
-                           total: Int64, signature: FileSignature,
-                           carver: SignatureFileCarver, deviceID: DeviceID) -> RecoverableFile? {
-    let formBytes = [buf[rel + 8], buf[rel + 9], buf[rel + 10], buf[rel + 11]]
-    guard let formString = String(bytes: formBytes, encoding: .ascii),
-          let form = SignatureFileCarver.riffForm(formString) else { return nil }
-
-    // Payload size is a little-endian UInt32 at offset 4; the whole file is that + 8 (RIFF header).
-    let payload = UInt32(buf[rel + 4]) | (UInt32(buf[rel + 5]) << 8)
-        | (UInt32(buf[rel + 6]) << 16) | (UInt32(buf[rel + 7]) << 24)
-    let declared = Int64(payload) + 8
-    let cap = min(signature.maxExpectedSize, total - absolute)
-    let size = (declared >= 16 && declared <= cap) ? declared : cap
-
-    return carver.makeContainerFile(fileExtension: form.fileExtension, fileType: form.fileType,
-                                    displayName: form.displayName, offset: absolute, size: size,
-                                    deviceID: deviceID)
-}
-
-/// Byte size of a TIFF field type (BYTE/ASCII=1, SHORT=2, LONG/IFD=4, RATIONAL/LONG8=8). 0 if
-/// unknown. Used to read strip/tile offset & byte-count arrays during TIFF sizing.
-private func tiffTypeSize(_ type: Int) -> Int {
-    switch type {
-    case 1, 2, 6, 7: return 1
-    case 3, 8: return 2
-    case 4, 9, 11, 13: return 4
-    case 5, 10, 12, 16, 17, 18: return 8
-    default: return 0
     }
 }
 

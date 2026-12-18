@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import RecoverDCore
 import RecoverDEngine
 
@@ -28,6 +29,10 @@ struct PreviewView: View {
             headerBar
             Divider()
             contentArea
+            if fileExtension.lowercased() == "avi" {
+                Divider()
+                AVIRecoveryBar(content: contentReader)
+            }
         }
         .frame(minWidth: 600, minHeight: 400)
     }
@@ -44,10 +49,7 @@ struct PreviewView: View {
                         Text(file.fileType.displayName)
                     }
                     statusBadge
-                    if file.isLowConfidence {
-                        Label("low confidence", systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.orange)
-                    }
+                    QualityLabel(quality: file.recoveryQuality)
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -70,7 +72,11 @@ struct PreviewView: View {
             VideoPreviewView(contentReader: contentReader, fileSize: file.size, audioOnly: true,
                              fileExtension: fileExtension)
         case .document:
-            PDFPreviewView(contentReader: contentReader)
+            if fileExtension.lowercased() == "pdf" {
+                PDFPreviewView(contentReader: contentReader)
+            } else {
+                unsupportedView
+            }
         case .text:
             TextPreviewView(contentReader: contentReader)
         default:
@@ -145,6 +151,51 @@ struct PreviewView: View {
             }
         } catch {
             identifyMessage = "Couldn't read the file: \(error.localizedDescription)"
+        }
+    }
+}
+
+private struct AVIRecoveryBar: View {
+    let content: FileContentReader
+    @State private var message: String?
+    @State private var task: Task<Void, Never>?
+
+    var body: some View {
+        HStack {
+            Text(message ?? "Try a silent copy from complete Motion JPEG frames in the first 128 MiB.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Spacer()
+            if let task {
+                ProgressView().controlSize(.small)
+                Button("Cancel") { task.cancel() }
+            } else {
+                Button("Save Silent AVI…") { save() }
+            }
+        }
+        .padding(12)
+        .onDisappear { task?.cancel() }
+    }
+
+    private func save() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.avi]
+        let name = (content.file.displayName as NSString).lastPathComponent
+        panel.nameFieldStringValue = (name as NSString).deletingPathExtension + "_partial.avi"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        message = "Looking for complete Motion JPEG frames…"
+        task = Task {
+            defer { task = nil }
+            do {
+                let (data, count) = try await AVIRecovery.salvage(content)
+                defer { data.wipe() }
+                try await ExportManager().export(data: data, to: url)
+                message = "Saved a silent AVI with \(count) frames. Damaged frames may be missing."
+            } catch is CancellationError {
+                message = "Recovery stopped."
+            } catch {
+                message = (error as? RecoverDError)?.localizedDescription ?? error.localizedDescription
+            }
         }
     }
 }

@@ -16,8 +16,8 @@ import RecoverDCore
 ///
 /// Directory entries are 32 bytes. A file is an "entry set": one File entry (type 0x85, or 0x05
 /// when deleted — the InUse bit 0x80 is cleared) followed by `SecondaryCount` secondary
-/// entries: exactly one Stream Extension (0x86 / 0x06 deleted) and one or more File Name
-/// entries (0x81 / 0x01 deleted, 15 UTF-16 chars each). The name is the concatenation of the
+/// entries: exactly one Stream Extension (0xC0 / 0x40 deleted) and one or more File Name
+/// entries (0xC1 / 0x41 deleted, 15 UTF-16 chars each). The name is the concatenation of the
 /// File Name entries' characters, truncated to the stream's `NameLength`.
 ///
 /// Recovery:
@@ -61,6 +61,7 @@ public struct EXFATParser: FilesystemParser {
         let sectorsPerCluster: Int
         let bytesPerCluster: Int
         let clusterHeapOffsetBytes: Int64
+        let heapEnd: Int64
         let fatOffsetBytes: Int64
         let fatLengthBytes: Int
         let rootCluster: UInt32
@@ -92,16 +93,24 @@ public struct EXFATParser: FilesystemParser {
         let rootCluster = readU32LE(bytes, at: 0x60)
         let bytesPerSectorShift = bytes[0x6C]
         let sectorsPerClusterShift = bytes[0x6D]
-        guard bytesPerSectorShift <= 12, sectorsPerClusterShift <= 25 else {
+        guard (9...12).contains(bytesPerSectorShift), sectorsPerClusterShift <= 25 - bytesPerSectorShift else {
             throw RecoverDError.unsupportedFilesystem("exFAT invalid shift field")
         }
         let bytesPerSector = 1 << bytesPerSectorShift
         let sectorsPerCluster = 1 << sectorsPerClusterShift
+        let length = await reader.totalSize
+        let heap = Int64(clusterHeapOffset) * Int64(bytesPerSector)
+        guard heap < length, clusterCount > 0, clusterCount <= 0xFFFFFFF5,
+              Int64(fatOffset) + Int64(fatLength) <= Int64(clusterHeapOffset),
+              fatLength > 0, Int64(fatLength) * Int64(bytesPerSector) <= 512 * 1024 * 1024 else {
+            throw RecoverDError.unsupportedFilesystem("Invalid or unsupported exFAT geometry")
+        }
         return Volume(
             bytesPerSector: bytesPerSector,
             sectorsPerCluster: sectorsPerCluster,
             bytesPerCluster: bytesPerSector * sectorsPerCluster,
-            clusterHeapOffsetBytes: Int64(clusterHeapOffset) * Int64(bytesPerSector),
+            clusterHeapOffsetBytes: heap,
+            heapEnd: min(length, heap + Int64(clusterCount) * Int64(bytesPerSector * sectorsPerCluster)),
             fatOffsetBytes: Int64(fatOffset) * Int64(bytesPerSector),
             fatLengthBytes: Int(fatLength) * bytesPerSector,
             rootCluster: rootCluster,
@@ -124,14 +133,13 @@ public struct EXFATParser: FilesystemParser {
         return readU32LE(fat, at: off)
     }
 
-    private func isEOC(_ entry: UInt32) -> Bool { entry >= 0xFFFFFFF8 }
-
-    private func clusterChain(first: UInt32, fat: [UInt8]) -> [UInt32] {
+    private func clusterChain(first: UInt32, fat: [UInt8], volume: Volume, limit: Int) -> [UInt32] {
         guard first >= 2, first < 0xFFFFFFF7 else { return [] }
         var chain: [UInt32] = []
         var seen: Set<UInt32> = []
         var cur = first
-        while cur >= 2, cur < 0xFFFFFFF7, !isEOC(cur), !seen.contains(cur) {
+        while chain.count < limit, cur >= 2, cur - 2 < volume.clusterCount,
+              clusterByteOffset(cur, volume: volume) < volume.heapEnd, !seen.contains(cur) {
             chain.append(cur)
             seen.insert(cur)
             cur = fatEntry(fat, cluster: cur)
@@ -148,6 +156,7 @@ public struct EXFATParser: FilesystemParser {
     private func walkDirectory(
         firstCluster: UInt32,
         parentPath: String,
+        contiguousBytes: Int64? = nil,
         volume: Volume,
         fat: [UInt8],
         visited: inout Set<UInt32>
@@ -156,8 +165,18 @@ public struct EXFATParser: FilesystemParser {
         guard !visited.contains(firstCluster) else { return [] }
         visited.insert(firstCluster)
 
-        let chain = clusterChain(first: firstCluster, fat: fat)
-        guard !chain.isEmpty else { return [] }
+        let chain: [UInt32]
+        if let contiguousBytes {
+            guard contiguousBytes > 0, contiguousBytes <= 256 * 1024 * 1024 else { return [] }
+            let count = (contiguousBytes - 1) / Int64(volume.bytesPerCluster) + 1
+            guard Int64(firstCluster) - 2 + count <= Int64(volume.clusterCount) else { return [] }
+            chain = (0..<count).map { firstCluster + UInt32($0) }
+        } else {
+            chain = clusterChain(first: firstCluster, fat: fat, volume: volume,
+                                 limit: (256 * 1024 * 1024) / volume.bytesPerCluster)
+        }
+        guard !chain.isEmpty, chain.count <= (256 * 1024 * 1024) / volume.bytesPerCluster,
+              chain.allSatisfy({ $0 - 2 < volume.clusterCount }) else { return [] }
         let dirBytes = try await readClusters(chain: chain, volume: volume)
         let entryCount = dirBytes.count / 32
 
@@ -180,6 +199,7 @@ public struct EXFATParser: FilesystemParser {
 
                 var streamFirstCluster: UInt32 = 0
                 var streamDataLength: Int64 = 0
+                var validLength: Int64 = 0
                 var streamNameLength: Int = 0
                 var streamNoFatChain = false
                 var nameChars: [UInt16] = []
@@ -190,13 +210,15 @@ public struct EXFATParser: FilesystemParser {
                     guard sIdx < entryCount else { break }
                     let sBase = sIdx * 32
                     let secTypeCode = dirBytes[sBase] & 0x7F
+                    guard secTypeCode & 0x40 != 0 else { break }
                     consumed += 1
-                    if secTypeCode == 0x06 { // Stream Extension
+                    if secTypeCode == 0x40 { // Stream Extension
                         streamNoFatChain = (dirBytes[sBase + 1] & 0x02) != 0
                         streamNameLength = Int(dirBytes[sBase + 3])
+                        validLength = Int64(bitPattern: readU64LE(dirBytes, at: sBase + 0x08))
                         streamFirstCluster = readU32LE(dirBytes, at: sBase + 0x14)
                         streamDataLength = Int64(bitPattern: readU64LE(dirBytes, at: sBase + 0x18))
-                    } else if secTypeCode == 0x01 { // File Name
+                    } else if secTypeCode == 0x41 { // File Name
                         for c in 0..<15 {
                             let v = readU16LE(dirBytes, at: sBase + 2 + c * 2)
                             if v == 0 { break }
@@ -207,7 +229,10 @@ public struct EXFATParser: FilesystemParser {
                 i += 1 + consumed
 
                 let name = decodeUTF16String(nameChars, maxLength: streamNameLength)
-                guard !name.isEmpty else { continue }
+                guard !name.isEmpty, streamNameLength > 0, nameChars.count >= streamNameLength,
+                      validLength >= 0, validLength <= streamDataLength, streamDataLength <= Int64(volume.clusterCount) * Int64(volume.bytesPerCluster),
+                      streamDataLength == 0 || (streamFirstCluster >= 2 && streamFirstCluster - 2 < volume.clusterCount)
+                else { continue }
                 let path = parentPath.isEmpty ? name : "\(parentPath)/\(name)"
 
                 if isDirectory {
@@ -215,6 +240,7 @@ public struct EXFATParser: FilesystemParser {
                         let sub = try await walkDirectory(
                             firstCluster: streamFirstCluster,
                             parentPath: path,
+                            contiguousBytes: streamNoFatChain ? streamDataLength : nil,
                             volume: volume,
                             fat: fat,
                             visited: &visited
@@ -225,7 +251,8 @@ public struct EXFATParser: FilesystemParser {
                 } else {
                     results.append(makeFile(
                         name: path,
-                        size: streamDataLength,
+                        size: validLength,
+                        incomplete: validLength < streamDataLength,
                         firstCluster: streamFirstCluster,
                         volume: volume,
                         fat: fat,
@@ -247,6 +274,7 @@ public struct EXFATParser: FilesystemParser {
 
     private func makeFile(name: String,
                           size: Int64,
+                          incomplete: Bool,
                           firstCluster: UInt32,
                           volume: Volume,
                           fat: [UInt8],
@@ -256,26 +284,24 @@ public struct EXFATParser: FilesystemParser {
                           modified: Date?,
                           accessed: Date?) -> RecoverableFile {
         let baseOffset = firstCluster >= 2 ? clusterByteOffset(firstCluster, volume: volume) : 0
-        var extents: [ByteRange]? = nil
-
+        var available = min(size, max(0, volume.heapEnd - baseOffset))
+        var extents: [ByteRange]?
         if !deleted, firstCluster >= 2, size > 0 {
             if noFatChain {
-                extents = [ByteRange(offset: baseOffset, length: size)]
+                extents = [ByteRange(offset: baseOffset, length: available)]
             } else {
-                let chain = clusterChain(first: firstCluster, fat: fat)
-                if !chain.isEmpty {
-                    var runs = chain.map {
-                        ByteRange(offset: clusterByteOffset($0, volume: volume),
-                                  length: Int64(volume.bytesPerCluster))
-                    }
-                    let total = runs.reduce(Int64(0)) { $0 + $1.length }
-                    let overrun = total - size
-                    if overrun > 0, let last = runs.last {
-                        runs[runs.count - 1] = ByteRange(offset: last.offset,
-                                                         length: last.length - overrun)
-                    }
-                    extents = runs
+                let required = Int((size - 1) / Int64(volume.bytesPerCluster) + 1)
+                let chain = clusterChain(first: firstCluster, fat: fat, volume: volume, limit: required)
+                var runs: [ByteRange] = []
+                available = 0
+                for cluster in chain {
+                    let start = clusterByteOffset(cluster, volume: volume)
+                    let length = min(Int64(volume.bytesPerCluster), size - available, volume.heapEnd - start)
+                    runs.append(ByteRange(offset: start, length: length))
+                    available += length
+                    if available == size || length < volume.bytesPerCluster { break }
                 }
+                extents = runs
             }
         }
 
@@ -284,16 +310,17 @@ public struct EXFATParser: FilesystemParser {
             displayName: name,
             originalPath: name,
             fileType: inferFileTypeFromName(name),
-            size: size,
+            size: available,
             byteOffset: baseOffset,
             allocationStatus: deleted ? .deleted : .live,
             creationDate: created,
             modificationDate: modified,
             deletionDate: deleted ? modified : nil,
             sourceDeviceID: deviceID,
-            confidence: deleted ? 0.5 : 0.95,
+            confidence: incomplete || available < size ? 0.3 : (deleted ? 0.5 : 0.95),
             signatureMatch: nil,
-            extents: extents
+            extents: extents,
+            recoveryQuality: available > 0 && (incomplete || available < size) ? .partial : nil
         )
     }
 
@@ -304,7 +331,9 @@ public struct EXFATParser: FilesystemParser {
         out.reserveCapacity(chain.count * volume.bytesPerCluster)
         for cluster in chain {
             let off = clusterByteOffset(cluster, volume: volume)
-            let chunk = try await reader.read(at: off, count: volume.bytesPerCluster)
+            guard off < volume.heapEnd else { break }
+            let count = min(volume.bytesPerCluster, Int(volume.heapEnd - off))
+            let chunk = try await reader.read(at: off, count: count)
             defer { chunk.wipe() }
             out.append(contentsOf: chunk.withUnsafeBytes { Array($0) })
         }

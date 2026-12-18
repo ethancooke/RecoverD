@@ -83,7 +83,7 @@ enum MP4Leaf {
     static func mdatHeader(payloadLength: Int64) -> [UInt8] {
         let total = 8 + payloadLength
         if total > 0xFFFF_FFFF {
-            return MP4Endian.u32(1) + Array("mdat".utf8) + MP4Endian.u64(total)
+            return MP4Endian.u32(1) + Array("mdat".utf8) + MP4Endian.u64(total + 8)
         }
         return MP4Endian.u32(total) + Array("mdat".utf8)
     }
@@ -91,7 +91,7 @@ enum MP4Leaf {
 
 enum MP4Rebuilder {
 
-    private static let compositeTypes: Set<String> = ["moov", "trak", "mdia", "minf", "stbl", "edts", "dinf", "udta"]
+    private static let compositeTypes: Set<String> = ["trak", "mdia", "minf", "stbl"]
 
     static func rebuildMoov(
         referenceMoov: [UInt8],
@@ -101,7 +101,7 @@ enum MP4Rebuilder {
         outputPayloadStart: Int64
     ) throws -> [UInt8] {
         let moovBox = MP4MemBox(type: "moov", raw: referenceMoov)
-        let root = MP4BuilderNode(composite: "moov", children: MP4MemBoxes.children(of: moovBox).map(node(from:)))
+        let root = MP4BuilderNode(composite: "moov", children: MP4MemBoxes.children(of: moovBox).map { node(from: $0, depth: 0) })
 
         guard let mvhd = root.first("mvhd") else {
             throw MP4RepairError.referenceUnusable("reference moov has no mvhd")
@@ -109,7 +109,6 @@ enum MP4Rebuilder {
 
         var keptTracks: [(kind: MP4ReferenceTrackModel.Kind, durationTimescale: Int64, timescale: Int)] = []
         var newTraks: [MP4BuilderNode] = []
-        var nonTrakChildren: [MP4BuilderNode] = []
         var handledKinds = Set<MP4ReferenceTrackModel.Kind>()
 
         for child in root.children ?? [] {
@@ -123,8 +122,6 @@ enum MP4Rebuilder {
                     handledKinds.insert(kind)
                     newTraks.append(rebuilt)
                 }
-            } else {
-                nonTrakChildren.append(child)
             }
         }
 
@@ -134,13 +131,11 @@ enum MP4Rebuilder {
 
         let mvhdTimescale = reference.mvhdTimescale
         let mvhdDuration = keptTracks
-            .map { $0.durationTimescale * Int64(mvhdTimescale) / Int64(max(1, $0.timescale)) }
+            .map { movieDuration($0.durationTimescale, from: $0.timescale, to: mvhdTimescale) }
             .max() ?? 0
         patchDuration(mvhd, duration: mvhdDuration)
 
-        root.children = [mvhd]
-            + nonTrakChildren.filter { $0.type != "mvhd" }
-            + newTraks
+        root.children = [mvhd] + newTraks
         return root.serialized()
     }
 
@@ -228,18 +223,23 @@ enum MP4Rebuilder {
         }
         let rebuiltTrak = MP4BuilderNode(
             composite: "trak",
-            children: (trak.children ?? []).filter { $0.type != "mdia" } + [rebuiltMdia]
+            children: (trak.children ?? []).filter { $0.type == "tkhd" } + [rebuiltMdia]
         )
         if let tkhd {
-            patchDuration(tkhd, duration: durationTimescale)
+            patchDuration(tkhd, duration: movieDuration(durationTimescale, from: model.timescale, to: reference.mvhdTimescale))
         }
 
         keptTracks.append((kind, durationTimescale, model.timescale))
         return rebuiltTrak
     }
 
+    private static func movieDuration(_ ticks: Int64, from: Int, to: Int) -> Int64 {
+        let converted = (Double(ticks) * Double(to) / Double(from)).rounded()
+        return converted < Double(Int64.max) ? Int64(converted) : Int64.max
+    }
+
     private static func patchDuration(_ node: MP4BuilderNode, duration: Int64) {
-        guard var raw = node.raw, raw.count >= 44 else { return }
+        guard var raw = node.raw, raw.count > 8 else { return }
         let version = raw[8]
         let offset = version == 1 ? (node.type == "tkhd" ? 36 : 32) : (node.type == "tkhd" ? 28 : 24)
         if version == 1 {
@@ -263,6 +263,7 @@ enum MP4Rebuilder {
         ftyp: [UInt8]?,
         payloadStart: Int64,
         payloadLength: Int64,
+        ranges: [Range<Int64>],
         reader: any RawBlockReader,
         moov: [UInt8],
         progress: (@Sendable (Double) -> Void)?
@@ -270,32 +271,39 @@ enum MP4Rebuilder {
         try Task.checkCancellation()
         let header = MP4Leaf.mdatHeader(payloadLength: payloadLength)
         let head = (ftyp ?? MP4Leaf.defaultFTYP()) + header
-        var output = Data()
-        output.reserveCapacity(Int(head.count) + Int(payloadLength) + moov.count)
-        output.append(contentsOf: head)
-
-        let end = payloadStart + payloadLength
-        var pos = payloadStart
-        let chunkSize: Int64 = 1024 * 1024
-        while pos < end {
-            try Task.checkCancellation()
-            let count = Int(min(chunkSize, end - pos))
-            let chunk = try await reader.read(at: pos, count: count)
-            defer { chunk.wipe() }
-            chunk.withUnsafeBytes { buf in
-                output.append(contentsOf: buf)
-            }
-            pos += Int64(count)
-            progress?(min(1.0, Double(pos - payloadStart) / Double(max(1, payloadLength))))
+        let total = head.count + Int(payloadLength) + moov.count
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: total, alignment: 16)
+        var transferred = false
+        defer {
+            if !transferred { SecureData(owning: buffer).wipe() }
         }
-
-        output.append(contentsOf: moov)
-        return SecureData(data: output)
+        buffer.copyBytes(from: head)
+        var cursor = head.count
+        for range in ranges {
+            var pos = range.lowerBound
+            while pos < range.upperBound {
+                try Task.checkCancellation()
+                let count = Int(min(1024 * 1024, range.upperBound - pos))
+                let chunk = try await reader.read(at: payloadStart + pos, count: count)
+                defer { chunk.wipe() }
+                guard chunk.count == count, cursor <= total - count else {
+                    throw MP4RepairError.rebuildFailed("short read while copying samples")
+                }
+                chunk.withUnsafeBytes { buffer[cursor..<(cursor + count)].copyBytes(from: $0) }
+                cursor += count
+                pos += Int64(count)
+                progress?(Double(cursor - head.count) / Double(max(1, payloadLength)))
+            }
+        }
+        guard cursor == total - moov.count else { throw MP4RepairError.rebuildFailed("invalid sample lengths") }
+        buffer[cursor...].copyBytes(from: moov)
+        transferred = true
+        return SecureData(owning: buffer)
     }
 
-    private static func node(from box: MP4MemBox) -> MP4BuilderNode {
-        if compositeTypes.contains(box.type) {
-            return MP4BuilderNode(composite: box.type, children: MP4MemBoxes.children(of: box).map(node(from:)))
+    private static func node(from box: MP4MemBox, depth: Int) -> MP4BuilderNode {
+        if depth < 4, compositeTypes.contains(box.type) {
+            return MP4BuilderNode(composite: box.type, children: MP4MemBoxes.children(of: box).map { node(from: $0, depth: depth + 1) })
         }
         return MP4BuilderNode(leaf: box)
     }

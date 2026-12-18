@@ -27,6 +27,7 @@ final class InMemoryAssetLoader: NSObject, AVAssetResourceLoaderDelegate, @unche
     private let contentTypeUTI: String
     private let fileExtension: String
     private let lock = NSLock()
+    private var remainingBytes: Int?
     private var _pendingRequests: Set<ObjectIdentifier> = []
 
     private var pendingRequests: Set<ObjectIdentifier> {
@@ -41,7 +42,17 @@ final class InMemoryAssetLoader: NSObject, AVAssetResourceLoaderDelegate, @unche
         lock.lock(); _pendingRequests.remove(ObjectIdentifier(request)); lock.unlock()
     }
 
-    init(contentReader: FileContentReader, fileExtension: String = "") {
+    private func reserve(_ count: Int) -> Bool {
+        lock.withLock {
+            guard let remainingBytes else { return true }
+            guard count <= remainingBytes else { return false }
+            self.remainingBytes = remainingBytes - count
+            return true
+        }
+    }
+
+    init(contentReader: FileContentReader, fileExtension: String = "", byteLimit: Int? = nil) {
+        self.remainingBytes = byteLimit
         self.contentReader = contentReader
         self.fileExtension = fileExtension.lowercased()
         // Resolve the extension to a concrete UTI so AVFoundation knows the format. Fall back to
@@ -100,6 +111,7 @@ final class InMemoryAssetLoader: NSObject, AVAssetResourceLoaderDelegate, @unche
                 guard pos < end else { break }
                 let want = Int(min(Int64(chunkSize), end - pos))
                 do {
+                    guard self?.reserve(want) == true else { throw RecoverDError.invalidRange }
                     let data = try await contentReader.read(at: pos, count: want)
                     if data.count == 0 { data.wipe(); break } // EOF
                     data.withUnsafeBytes { dataRequest.respond(with: Data($0)) }

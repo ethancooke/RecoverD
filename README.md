@@ -38,9 +38,12 @@ implemented and tested end-to-end against fixture images and real external devic
 - **Deep / carving scan** with a broad signature table: JPEG, PNG, GIF, PDF, ZIP, RIFF (AVI/WAV/
   WebP), MP3 (ID3 + raw frame sync), FLAC, Ogg, ISO-BMFF (MP4/MOV/M4A/HEIC), Matroska/WebM, MPEG
   program stream, TIFF, and camera RAW (ORF, RW2, Fujifilm RAF, Sigma X3F, Canon CR2/CR3, plus
-  NEF/ARW/DNG via the TIFF path). Container formats are **sized from their headers** (IFDs, EBML
-  Segment size, RIFF/ISO-BMFF box chains, RAF header directory) rather than capped. "Try harder"
-  and "Include RAW" toggles trade recall for precision/speed.
+  NEF/ARW/DNG via the TIFF path). Deep Scan checks all of these automatically.
+- **Recovery quality** defaults to **High + partial**. Choose **All matches** or **Uncertain**
+  in the results to review weaker candidates and embedded images without scanning again.
+- **[Partial media recovery](docs/MEDIA_RECOVERY.md)** can save a damaged JPEG preview,
+  rebuild an H.264 MP4 index from a matching reference clip, or save surviving Motion JPEG
+  frames as a silent AVI. The guide covers format limits and decoder checks.
 - **Content sniffing** (`FileTypeSniffer`) identifies files by their bytes when the name/extension
   is missing or misleading, plus an in-app "Identify file type" action in the preview.
 - **In-app previews**: photo, video (streamed via an in-memory AVFoundation resource loader), PDF,
@@ -78,8 +81,8 @@ pairs a privileged low-level engine with a SwiftUI UI. Keep as-is.
 - **File-system parsing**: **exFAT, FAT12/16/32, and NTFS implemented**; APFS (via `libfsapfs`
   bridging) and HFS+ planned.
 - **Signature carving** of JPEG, PNG, GIF, PDF, ZIP, RIFF, MP3, FLAC, Ogg, MP4/MOV/M4A/HEIC,
-  Matroska/WebM, MPEG, TIFF, and camera RAW — header-sized where possible, with "Try harder" and
-  "Include RAW" toggles.
+  Matroska/WebM, MPEG, TIFF, and camera RAW. RecoverD checks each format’s structure and
+  groups ZIP members, Ogg pages and adjacent audio frames into files.
 - **Content sniffing** that types files by their bytes when the name/extension is wrong or missing.
 - **In-app previews** for photos, video, PDF, and text — streamed from RAM, never written to disk.
 - **No-copy raw device reads** (`authopen` + `pread`, one admin prompt) — the source drive is never
@@ -252,8 +255,7 @@ See `Sources/RecoverDEngine/Devices/BlockDeviceReader.swift` (`RawBlockReader` +
    never content — would let long scans survive an app restart).
 7. **`MemoryHygiene` service** that registers every `SecureData` holder for deterministic
    zero-on-quit (today's quit-wipe is best-effort).
-8. **Carving refinements**: footer/structure-based sizing for the remaining best-guess formats
-   (GIF/ZIP/MP3/FLAC/Ogg/MPEG), plus more signatures.
+8. **Carving refinements** for fragmented files, unreadable sectors and additional camera models.
 
 Already landed: exFAT + FAT12/16/32 + NTFS parsing, the Developer ID signing + notarization +
 packaging pipeline (`Scripts/release.sh` + the `Release` workflow), signature carving for the

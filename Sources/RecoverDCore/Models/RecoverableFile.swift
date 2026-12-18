@@ -45,6 +45,12 @@ public enum RepairHint: String, Sendable, Hashable {
     case mp4MissingMoov
 }
 
+public enum RecoveryQuality: String, Sendable, Hashable, CaseIterable {
+    case high = "High confidence"
+    case partial = "Partial"
+    case uncertain = "Uncertain"
+}
+
 /// In-memory metadata for a recoverable file.
 ///
 /// SECURITY INVARIANT: this type holds *metadata only*. It never stores file *content* bytes.
@@ -64,6 +70,8 @@ public struct RecoverableFile: Identifiable, Hashable, Sendable {
     public var deletionDate: Date?
     public var sourceDeviceID: DeviceID
     public var confidence: Double
+    public var recoveryQuality: RecoveryQuality
+    public var embeddedPreview: ByteRange?
     public var signatureMatch: String?
     public var extents: [ByteRange]?
     public var repairHint: RepairHint?
@@ -83,7 +91,9 @@ public struct RecoverableFile: Identifiable, Hashable, Sendable {
         confidence: Double = 0,
         signatureMatch: String? = nil,
         extents: [ByteRange]? = nil,
-        repairHint: RepairHint? = nil
+        repairHint: RepairHint? = nil,
+        recoveryQuality: RecoveryQuality? = nil,
+        embeddedPreview: ByteRange? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -97,6 +107,14 @@ public struct RecoverableFile: Identifiable, Hashable, Sendable {
         self.deletionDate = deletionDate
         self.sourceDeviceID = sourceDeviceID
         self.confidence = confidence
+        self.embeddedPreview = embeddedPreview
+        self.recoveryQuality = recoveryQuality ?? {
+            if size <= 0 { return .uncertain }
+            if repairHint != nil { return .partial }
+            if confidence >= 0.7 { return .high }
+            if allocationStatus == .deleted && confidence >= 0.5 { return .partial }
+            return .uncertain
+        }()
         self.signatureMatch = signatureMatch
         self.extents = extents
         self.repairHint = repairHint
@@ -107,9 +125,7 @@ public struct RecoverableFile: Identifiable, Hashable, Sendable {
     /// True when the engine knows a specific way to repair this file (see `RepairHint`).
     public var isRepairable: Bool { repairHint != nil }
 
-    /// Flagged uncertain in the UI (e.g. an MP4 carve with no `moov` atom — a fragment or false
-    /// positive). The threshold keeps footer-bounded/known-form carves and live files unflagged.
-    public var isLowConfidence: Bool { confidence < 0.5 }
+    public var isLowConfidence: Bool { recoveryQuality != .high }
     public var canPreview: Bool {
         switch fileType {
         case .image, .video, .audio, .text, .document: true

@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-@preconcurrency import AVFoundation
 import RecoverDCore
 import RecoverDEngine
 
@@ -41,9 +40,6 @@ final class RecoverySessionViewModel {
     var sourceName = ""
     var preparation: String?
     var scanMode: ScanMode = .quick
-    /// Deep-scan carve options chosen before starting (Try harder / include RAW).
-    var tryHarderCarve: Bool = false
-    var includeRAWCarve: Bool = false
     var progress = ScanProgress() {
         didSet {
             if phase != progress.phase { phase = progress.phase }
@@ -85,7 +81,6 @@ final class RecoverySessionViewModel {
 
     init() {
         Self.shared = self
-        thumbnails.totalCostLimit = 32 * 1024 * 1024
     }
 
     var selectedDevice: DeviceInfo? {
@@ -221,8 +216,7 @@ final class RecoverySessionViewModel {
                            liveFiles: [RecoverableFile] = []) async throws {
         try Task.checkCancellation()
         self.reader = reader
-        await engine.startScan(device: device, mode: scanMode, reader: reader,
-                               options: CarveOptions(tryHarder: tryHarderCarve, includeRAW: includeRAWCarve))
+        await engine.startScan(device: device, mode: scanMode, reader: reader)
         try Task.checkCancellation()
         let engine = self.engine
         progressTask = Task { [weak self] in
@@ -282,9 +276,7 @@ final class RecoverySessionViewModel {
         lastError = nil
         sourceName = ""
         scanStrategy = .unknown
-        thumbnailGeneration += 1
-        thumbnails.removeAllObjects()
-        thumbnailFailed.removeAll()
+        thumbnails.clear()
         await engine.clear()
         await sessionCache?.purge()
         await rawReader?.close()
@@ -294,43 +286,19 @@ final class RecoverySessionViewModel {
         progress = ScanProgress()
     }
 
-    private let thumbnails = NSCache<NSString, NSImage>()
-    private var thumbnailGeneration = 0
-    private var thumbnailFailed: Set<FileID> = []
+    private let thumbnails = ThumbnailLoader()
 
-    func thumbnail(for file: RecoverableFile) async -> NSImage? {
-        let generation = thumbnailGeneration
-        let key = file.id.rawValue as NSString
-        if let cached = thumbnails.object(forKey: key) { return cached }
-        guard !thumbnailFailed.contains(file.id), file.fileType == .image || file.fileType == .video else { return nil }
-        do {
-            try await Task.sleep(for: .milliseconds(100))
-            let reader = try await contentReader(for: file)
-            try Task.checkCancellation()
-            let cgImage: CGImage
-            if file.fileType == .image {
-                cgImage = try await reader.decodeImage(maxBytes: 16 * 1024 * 1024, pixels: 128)
-            } else {
-                let ext = (file.displayName as NSString).pathExtension
-                let loader = InMemoryAssetLoader(contentReader: reader, fileExtension: ext)
-                defer { withExtendedLifetime(loader) {} }
-                let asset = loader.makeAsset()
-                let duration = try await asset.load(.duration)
-                try Task.checkCancellation()
-                let generator = AVAssetImageGenerator(asset: asset)
-                generator.maximumSize = NSSize(width: 128, height: 128)
-                generator.appliesPreferredTrackTransform = true
-                let time = CMTime(seconds: min(1, CMTimeGetSeconds(duration) / 2), preferredTimescale: 600)
-                cgImage = try await generator.image(at: time).image
+    func cachedThumbnail(for file: RecoverableFile) -> CGImage? {
+        thumbnails.cached(file.id)
+    }
+
+    func thumbnail(for file: RecoverableFile) async -> CGImage? {
+        await thumbnails.load(file) { [weak self] in
+            guard let self else { throw RecoverDError.deviceUnavailable }
+            if let rawReader, !file.id.rawValue.hasPrefix("mounted:") {
+                return FileContentReader(file: file, source: rawReader)
             }
-            try Task.checkCancellation()
-            guard generation == thumbnailGeneration else { return nil }
-            let image = NSImage(cgImage: cgImage, size: .zero)
-            thumbnails.setObject(image, forKey: key, cost: cgImage.bytesPerRow * cgImage.height)
-            return image
-        } catch {
-            if !Task.isCancelled && generation == thumbnailGeneration { thumbnailFailed.insert(file.id) }
-            return nil
+            return try await contentReader(for: file)
         }
     }
 
@@ -350,14 +318,15 @@ final class RecoverySessionViewModel {
     nonisolated static func repairReferenceCandidates(in files: [RecoverableFile]) async -> [RecoverableFile] {
         files.filter { file in
             guard file.fileType == .video, !file.isLowConfidence else { return false }
-            return file.signatureMatch == "MP4 video" || file.signatureMatch == "QuickTime video"
+            let ext = (file.displayName as NSString).pathExtension.lowercased()
+            return ["mp4", "mov", "m4v"].contains(ext) && (file.isCarved || file.allocationStatus == .live)
         }
     }
 
     func openRepair(for file: RecoverableFile) {
         resetRepairResult()
         repairFile = file
-        let stem = (file.displayName as NSString).deletingPathExtension
+        let stem = ((file.displayName as NSString).lastPathComponent as NSString).deletingPathExtension
         repairedSuggestedName = "\(stem)_repaired.mp4"
     }
 
@@ -382,10 +351,6 @@ final class RecoverySessionViewModel {
     func startRepair(of file: RecoverableFile,
                      referenceCandidate: RecoverableFile?,
                      referenceURL: URL?) async {
-        guard let reader else {
-            repairError = "The source device is no longer available."
-            return
-        }
         guard referenceCandidate != nil || referenceURL != nil else {
             repairError = "Choose a reference clip first."
             return
@@ -400,8 +365,8 @@ final class RecoverySessionViewModel {
             let referenceReader: any RawBlockReader
             let referenceSource: MP4RepairSource
             if let candidate = referenceCandidate {
-                referenceReader = reader
-                referenceSource = MP4RepairSource(offset: candidate.byteOffset, size: candidate.size)
+                referenceReader = try await contentReader(for: candidate)
+                referenceSource = MP4RepairSource(offset: 0, size: candidate.size)
             } else if let url = referenceURL {
                 let fileReader = try await URLBlockReader(url: url)
                 let total = await fileReader.totalSize
@@ -419,8 +384,8 @@ final class RecoverySessionViewModel {
             }
 
             let (data, report) = try await MP4Repairer().repair(
-                broken: MP4RepairSource(offset: file.byteOffset, size: file.size),
-                brokenReader: reader,
+                broken: MP4RepairSource(offset: 0, size: file.size),
+                brokenReader: try await contentReader(for: file),
                 reference: referenceSource,
                 referenceReader: referenceReader,
                 progress: { [weak self] update in
@@ -499,9 +464,7 @@ final class RecoverySessionViewModel {
     func wipeAllOnQuit() {
         progressTask?.cancel(); progressTask = nil
         preparationTask?.cancel(); preparationTask = nil
-        thumbnailGeneration += 1
-        thumbnails.removeAllObjects()
-        thumbnailFailed.removeAll()
+        thumbnails.clear()
         previewFile = nil
         repairedBytes?.wipe()
         repairedBytes = nil

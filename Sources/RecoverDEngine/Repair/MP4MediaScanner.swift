@@ -22,18 +22,46 @@ struct MP4ScanOutcome: Sendable {
     let stalled: Bool
     let skippedRegions: Int
 
-    var lastSampleEnd: Int64 {
-        var end: Int64 = 0
-        if let lastVideo = video.last { end = max(end, lastVideo.payloadOffset + lastVideo.size) }
-        if let lastAudio = audio.last { end = max(end, lastAudio.payloadOffset + lastAudio.byteLength) }
-        return end
+    func packedSamples() throws -> (video: [MP4ScannedVideoSample], audio: [MP4ScannedAudioChunk], ranges: [Range<Int64>], length: Int64) {
+        var ranges: [Range<Int64>] = []
+        var length: Int64 = 0
+        var frames: [MP4ScannedVideoSample] = []
+        var chunks: [MP4ScannedAudioChunk] = []
+        var v = 0
+        var a = 0
+        func include(_ start: Int64, _ count: Int64) throws {
+            guard count > 0, start >= (ranges.last?.upperBound ?? 0), count <= payloadLength - start else {
+                throw MP4RepairError.rebuildFailed("overlapping or incomplete samples")
+            }
+            if let last = ranges.last, last.upperBound == start {
+                ranges[ranges.count - 1] = last.lowerBound..<(start + count)
+            } else {
+                ranges.append(start..<(start + count))
+            }
+            length += count
+        }
+        while v < video.count || a < audio.count {
+            try Task.checkCancellation()
+            if a == audio.count || (v < video.count && video[v].payloadOffset < audio[a].payloadOffset) {
+                let item = video[v]
+                frames.append(.init(payloadOffset: length, size: item.size, keyframe: item.keyframe))
+                try include(item.payloadOffset, item.size)
+                v += 1
+            } else {
+                let item = audio[a]
+                chunks.append(.init(payloadOffset: length, frameSizes: item.frameSizes))
+                try include(item.payloadOffset, item.byteLength)
+                a += 1
+            }
+        }
+        return (frames, chunks, ranges, length)
     }
 }
 
 enum MP4MediaScanner {
 
     static let plausibleNalTypes: Set<UInt8> = [1, 5, 6, 7, 8, 9, 12]
-    static let minVideoFrames = 10
+    static let minVideoFrames = 3
     static let windowSize = 2 * 1024 * 1024
 
     struct Frame: Sendable {
@@ -80,7 +108,7 @@ enum MP4MediaScanner {
             try await ensure(pos, 6)
             let rel = Int(pos - windowStart)
             guard rel >= 0, rel + 6 <= window.count else { return nil }
-            guard let len = MP4Endian.u32BE(window, rel), len >= 4,
+            guard let len = MP4Endian.u32BE(window, rel), len >= 4 || (len == 2 && window[rel + 4] == 9),
                   len <= maxVideoSampleBytes,
                   pos + 4 + len <= payloadEnd else { return nil }
             let b0 = window[rel + 4]
@@ -109,51 +137,33 @@ enum MP4MediaScanner {
         var stalled = false
         var skippedRegions = 0
         var lastProgressVideoCount = 0
-        // A real video sample never approaches 4x the reference's largest sample; garbage
-        // "NALs" carved out of audio or filler carry random lengths that do.
-        let maxVideoSampleBytes = Int64(max(videoModel?.maxSampleSize ?? 1_000_000, 1) * 4)
+        let maxVideoSampleBytes = max(64 * 1024, Int64(videoModel?.maxSampleSize ?? 1_000_000) * 4)
 
         func resyncVideo(after from: Int64) async throws -> Int64? {
-            let bound = min(payloadEnd, from + Int64(windowSize))
+            let bound = from + min(payloadEnd - from, Int64(windowSize))
             var searchPos = from + 1
-            var lastWindowStart: Int64 = -1
             while searchPos < bound {
                 try Task.checkCancellation()
-                try await ensure(searchPos, 16)
-                if windowStart == lastWindowStart { return nil }
-                lastWindowStart = windowStart
-                var i = max(0, Int(searchPos - windowStart))
-                while i + 6 <= window.count {
-                    let b0 = window[i + 4]
+                try await ensure(searchPos, 6)
+                let bytes = window
+                let base = windowStart
+                var i = Int(searchPos - base)
+                guard i >= 0, i + 6 <= bytes.count else { break }
+                while i + 6 <= bytes.count, base + Int64(i) < bound {
+                    if i % 16384 == 0 { try Task.checkCancellation() }
+                    let b0 = bytes[i + 4]
                     if b0 & 0x80 == 0, plausibleNalTypes.contains(b0 & 0x1F),
-                       let len = MP4Endian.u32BE(window, i),
-                       len >= 4, len <= 4_000_000,
-                       windowStart + Int64(i) + 4 + len <= payloadEnd,
-                       let first = try await frame(at: windowStart + Int64(i)) {
-                        var hop = first.end
-                        var hopType: UInt8 = first.nalType
-                        var chain = 1
-                        while chain < 3, let next = try await frame(at: hop) {
-                            hopType = next.nalType
-                            hop = next.end
-                            chain += 1
-                        }
-                        // A 3-NAL chain always validates. A 2-NAL chain does when the second
-                        // NAL is a picture — the common `SEI + IDR` chunk boundary (config in
-                        // stsd, not in-band), which random audio bytes don't reproduce.
-                        if chain == 3 || (chain == 2 && (hopType == 1 || hopType == 5)) {
-                            return first.start
-                        }
-                        if windowStart != lastWindowStart {
-                            searchPos = max(searchPos, windowStart)
-                            break
+                       let len = MP4Endian.u32BE(bytes, i), len >= 4 || (len == 2 && b0 == 9),
+                       len <= maxVideoSampleBytes, len <= payloadEnd - base - Int64(i) - 4 {
+                        let start = base + Int64(i)
+                        if let second = try await frame(at: start + 4 + len) {
+                            if second.nalType == 1 || second.nalType == 5 { return start }
+                            if try await frame(at: second.end) != nil { return start }
                         }
                     }
                     i += 1
                 }
-                if windowStart == lastWindowStart {
-                    searchPos = min(bound, windowStart + Int64(window.count))
-                }
+                searchPos = base + Int64(i)
             }
             return nil
         }
@@ -196,9 +206,10 @@ enum MP4MediaScanner {
                         untrusted = true
                         break
                     }
-                    video.append(MP4ScannedVideoSample(payloadOffset: start - payloadStart,
-                                                        size: pos - start,
-                                                        keyframe: false))
+                    if !video.isEmpty {
+                        video.append(MP4ScannedVideoSample(payloadOffset: start - payloadStart,
+                                                            size: pos - start, keyframe: false))
+                    }
                     pendingAUStart = nil
                 default:
                     if pendingAUStart == nil { pendingAUStart = f.start }
@@ -207,6 +218,7 @@ enum MP4MediaScanner {
                 if !untrusted { continue }
             }
 
+            pendingAUStart = nil
             if let audioModel,
                await aacPlausibleStart(at: pos, byteAt: byte),
                let walked = try await walkAudioChunk(
@@ -251,10 +263,10 @@ enum MP4MediaScanner {
         byteAt: (Int64) async throws -> UInt8?,
         readBytes: (Int64, Int) async throws -> [UInt8]?
     ) async throws -> [Int]? {
-        let candidates = model.sampleSizesByFrequency
+        let candidates = model.sampleSizesByFrequency.filter { $0 > 0 }
         guard !candidates.isEmpty else { return nil }
-        let maxChunkBytes = max(Int64(64 * 1024),
-                                Int64(model.samplesPerChunkMode) * Int64(max(1, model.sampleSizeMode)) * 8)
+        let maxChunkBytes = min(Int64(1024 * 1024), max(Int64(64 * 1024),
+                                Int64(min(8192, model.samplesPerChunkMode)) * Int64(max(1, model.sampleSizeMode)) * 8))
         let minCandidate = Int64(candidates.min() ?? 1)
         let bySize = candidates.sorted()
 
@@ -291,7 +303,7 @@ enum MP4MediaScanner {
                 let b0 = buf[i + 4]
                 if b0 & 0x80 == 0, plausibleNalTypes.contains(b0 & 0x1F),
                    let len = MP4Endian.u32BE(buf, i),
-                   len >= 4, len <= 4_000_000,
+                   len >= 4 || (len == 2 && b0 == 9), len <= 4_000_000,
                    scanPos + Int64(i) + 4 + len <= payloadEnd,
                    let f = try await frameAt(scanPos + Int64(i)) {
                     targets.append(f.start)
@@ -301,14 +313,15 @@ enum MP4MediaScanner {
                 }
                 i += 1
             }
-            if !found { scanPos += Int64(buf.count) }
+            if !found { scanPos += Int64(max(1, buf.count - 5)) }
         }
         targets.append(payloadEnd)
 
         for target in targets {
             var dead: Set<Int64> = []
             func dfs(_ p: Int64, _ frames: [Int], _ budget: inout Int) async throws -> [Int]? {
-                guard budget > 0, !dead.contains(p) else { return nil }
+                try Task.checkCancellation()
+                guard frames.count <= 1024, budget > 0, !dead.contains(p) else { return nil }
                 budget -= 1
                 if p == target { return frames.isEmpty ? nil : frames }
                 guard target - p >= minCandidate else { return nil }

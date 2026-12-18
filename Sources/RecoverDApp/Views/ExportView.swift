@@ -28,6 +28,11 @@ struct ExportView: View {
                         .font(.title2.bold())
                     Text("Save copies on a different drive to avoid overwriting lost files.")
                         .foregroundStyle(.secondary)
+                    if files.contains(where: { $0.recoveryQuality == .uncertain }) {
+                        Label("Uncertain files may contain unrelated data. Check these copies before sharing.", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if hiddenCount > 0 {
                         Label("\(hiddenCount) of the selected files are hidden by filters.", systemImage: "line.3.horizontal.decrease.circle")
                             .foregroundStyle(.secondary)

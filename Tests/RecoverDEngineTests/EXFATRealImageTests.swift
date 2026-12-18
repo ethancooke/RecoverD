@@ -30,8 +30,7 @@ struct EXFATRealImageTests {
         let mnt = work.appendingPathComponent("mnt")
         try FileManager.default.createDirectory(at: mnt, withIntermediateDirectories: true)
 
-        // 1. Create a 2 MB exFAT image.
-        try await runHdiUtil(["create", "-size", "2m", "-fs", "exFAT",
+        try await runHdiUtil(["create", "-size", "32m", "-layout", "NONE", "-fs", "exFAT",
                               "-volname", "RECOVERDTEST", dmg.path])
 
         // 2. Attach it (nobrowse so it doesn't surface in Finder).

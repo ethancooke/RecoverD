@@ -45,7 +45,7 @@ public enum FileTypeSniffer {
             if sig.container == .tiff {
                 // Canon CR2: a generic little-endian TIFF with "CR" at offset 8.
                 if sig.fileExtension == "tiff", bytes[0] == 0x49,
-                   bytes.count >= 10, bytes[8] == 0x43, bytes[9] == 0x52 {
+                   bytes.count >= 12, bytes[8..<12].elementsEqual([67, 82, 2, 0]) {
                     return DetectedFileType(fileExtension: "cr2", fileType: .image, displayName: "Canon RAW")
                 }
                 return DetectedFileType(fileExtension: sig.fileExtension,

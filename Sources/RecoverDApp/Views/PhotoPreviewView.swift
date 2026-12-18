@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import RecoverDEngine
 
 /// Full-size photo preview with zoom and scroll. Reads the image from the source on demand,
@@ -9,7 +10,13 @@ struct PhotoPreviewView: View {
     @State private var image: CGImage?
     @State private var isLoading = true
     @State private var loadError: String?
+    @State private var partial = false
+    @State private var embedded = false
+    @State private var saving = false
+    @State private var saveMessage: String?
     @State private var zoom: CGFloat = 1.0
+
+    private var hasEmbeddedJPEG: Bool { contentReader.embeddedJPEGReader != nil }
 
     private let maxPreviewBytes: Int64 = 64 * 1024 * 1024 // 64 MB cap for preview
 
@@ -35,16 +42,58 @@ struct PhotoPreviewView: View {
                 errorView(loadError)
             }
         }
+        .safeAreaInset(edge: .top) {
+            if partial || hasEmbeddedJPEG, let image {
+                HStack {
+                    Label(saveMessage ?? (embedded
+                        ? "Showing the camera’s embedded JPEG. Use Recover Selected for the original file."
+                        : hasEmbeddedJPEG ? "This photo also contains a JPEG preview."
+                        : "Partial photo. Missing areas may look gray or distorted."), systemImage: "photo")
+                    Spacer()
+                    Button(hasEmbeddedJPEG ? "Save Embedded JPEG…" : "Save Partial JPEG…") { save(image) }
+                        .disabled(saving)
+                        .help(hasEmbeddedJPEG ? "Save the original embedded JPEG without re-encoding."
+                            : "Save a new JPEG from this preview, up to 4096 pixels on its longest side.")
+                }
+                .padding(10)
+                .background(.bar)
+            }
+        }
         .task { await loadImage() }
+    }
+
+    private func save(_ image: CGImage) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.jpeg]
+        let stem = (contentReader.file.displayName as NSString).lastPathComponent
+        panel.nameFieldStringValue = (stem as NSString).deletingPathExtension + (hasEmbeddedJPEG ? "_preview.jpg" : "_partial.jpg")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                if hasEmbeddedJPEG {
+                    try await contentReader.exportEmbeddedJPEG(to: url)
+                    saveMessage = "Embedded JPEG saved."
+                } else {
+                    try await FileContentReader.exportPartialPhoto(image, to: url)
+                    saveMessage = "Partial JPEG saved."
+                }
+            } catch {
+                saveMessage = "Couldn’t save this JPEG."
+            }
+        }
     }
 
     private func loadImage() async {
         isLoading = true
         loadError = nil
         do {
-            let decoded = try await contentReader.decodeImage(maxBytes: maxPreviewBytes, pixels: 4096)
+            let decoded = try await contentReader.decodePhoto(maxBytes: maxPreviewBytes)
             try Task.checkCancellation()
-            image = decoded
+            image = decoded.image
+            partial = decoded.partial
+            embedded = decoded.embedded
             isLoading = false
         } catch {
             loadError = "This image couldn’t be previewed. It may be incomplete or in an unsupported format."

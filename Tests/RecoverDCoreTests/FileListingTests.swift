@@ -6,11 +6,11 @@ struct FileListingTests {
     private var files: [RecoverableFile] {
         [
             RecoverableFile(id: FileID("10"), displayName: "clip10.mov", originalPath: "Été/clip10.mov",
-                            fileType: .video, size: 40, byteOffset: 0, allocationStatus: .deleted, sourceDeviceID: device),
+                            fileType: .video, size: 40, byteOffset: 0, allocationStatus: .deleted, sourceDeviceID: device, confidence: 0.85),
             RecoverableFile(id: FileID("1"), displayName: "clip1.mov", fileType: .video, size: 20,
-                            byteOffset: 40, allocationStatus: .live, sourceDeviceID: device),
+                            byteOffset: 40, allocationStatus: .live, sourceDeviceID: device, confidence: 0.85),
             RecoverableFile(id: FileID("2"), displayName: "clip2.jpg", originalPath: "Été/clip2.jpg",
-                            fileType: .image, size: 20, byteOffset: 60, sourceDeviceID: device)
+                            fileType: .image, size: 20, byteOffset: 60, sourceDeviceID: device, confidence: 0.85)
         ]
     }
 
@@ -49,5 +49,39 @@ struct FileListingTests {
             return try await FileListing().results(in: files)
         }
         await #expect(throws: CancellationError.self) { try await request.value }
+    }
+}
+
+extension FileListingTests {
+    @Test func qualityDefaultsAndCountsAreScopedToOtherFilters() async throws {
+        var input = files
+        input[0].recoveryQuality = .partial
+        input[2].recoveryQuality = .uncertain
+        var listing = FileListing()
+        let initial = try await listing.filtered(in: input)
+        #expect(initial.matches.map(\.id.rawValue) == ["10", "1"])
+        #expect(initial.uncertain == 1)
+        listing.quality = .all
+        #expect(try await listing.results(in: input) == input)
+        listing.quality = .uncertain
+        #expect(try await listing.results(in: input) == [input[2]])
+        listing.types = [.video]
+        #expect(try await listing.filtered(in: input).uncertain == 0)
+        listing.quality = .partial
+        #expect(try await listing.results(in: input) == [input[0]])
+        listing.quality = .high
+        #expect(try await listing.results(in: input) == [input[1]])
+        listing.hideLive = true
+        #expect(try await listing.results(in: input).isEmpty)
+    }
+
+    @Test func distinguishesDeletedEntriesFromUnboundedCarves() {
+        func estimated(_ status: AllocationStatus) -> RecoverableFile {
+            RecoverableFile(id: FileID("sample"), displayName: "item", size: 512, byteOffset: 0,
+                            allocationStatus: status, sourceDeviceID: device, confidence: 0.5)
+        }
+        #expect(estimated(.orphaned).recoveryQuality == .uncertain)
+        #expect(estimated(.deleted).recoveryQuality == .partial)
+        #expect(estimated(.orphaned).isLowConfidence)
     }
 }

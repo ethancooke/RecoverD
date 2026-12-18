@@ -70,7 +70,7 @@ enum MP4ReferenceParser {
         let mdiaChildren = MP4MemBoxes.children(of: mdia)
 
         guard let hdlr = MP4MemBoxes.first("hdlr", in: mdiaChildren),
-              hdlr.raw.count >= 16,
+              hdlr.raw.count >= 20,
               let handler = String(bytes: hdlr.raw[16..<20], encoding: .ascii),
               let kind = MP4ReferenceTrackModel.Kind.fromHandler(handler) else { return nil }
 
@@ -89,6 +89,13 @@ enum MP4ReferenceParser {
             throw MP4RepairError.referenceUnusable("reference track has no stsd box")
         }
 
+        if kind == .video {
+            guard let config = locate("avcC", in: stsd.raw), config.count >= 6, config[4] & 3 == 3 else {
+                throw MP4RepairError.referenceUnusable("choose an H.264 recording with four-byte NAL lengths")
+            }
+        } else if stsd.raw.count < 24 || !stsd.raw[20..<24].elementsEqual("mp4a".utf8) {
+            return nil
+        }
         let (delta, _) = sttsStats(stblChildren)
         guard delta > 0 else {
             throw MP4RepairError.referenceUnusable("reference track has no usable stts durations")

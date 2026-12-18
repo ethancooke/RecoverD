@@ -9,7 +9,8 @@ import RecoverDCore
 /// For contiguous files (carved or single-extent), reads are forwarded directly to the source
 /// at `file.byteOffset + fileOffset`. For fragmented files, the requested range is mapped to
 /// the correct extent(s) and assembled.
-public struct FileContentReader: Sendable {
+public struct FileContentReader: RawBlockReader {
+    public var blockSize: Int { 1 }
     public let file: RecoverableFile
     private let source: any RawBlockReader
 
@@ -45,23 +46,33 @@ public struct FileContentReader: Sendable {
 
     private func readFromExtents(fileOffset: Int64, count: Int, extents: [ByteRange]) async throws -> SecureData {
         let combined = UnsafeMutableRawBufferPointer.allocate(byteCount: count, alignment: 16)
+        let result = SecureData(owning: combined)
         if let base = combined.baseAddress { memset(base, 0, count) }
 
         var pos = 0
         var remaining = fileOffset
-        for ext in extents {
+        var index = 0
+        while index < extents.count, pos < count {
+            try Task.checkCancellation()
+            let ext = extents[index]
+            index += 1
+            guard ext.length > 0 else { continue }
             if remaining >= ext.length {
                 remaining -= ext.length
                 continue
             }
-            let skip = remaining
+            let start = ext.offset + remaining
+            var length = min(Int64(count - pos), ext.length - remaining)
             remaining = 0
-            let availableInExt = ext.length - skip
-            let toReadFromExt = Int(min(Int64(count - pos), availableInExt))
-            if toReadFromExt <= 0 { break }
+            while index < extents.count, length < count - pos {
+                let next = extents[index]
+                guard next.length > 0, next.offset >= start, next.offset - start == length else { break }
+                length += min(next.length, Int64(count - pos) - length)
+                index += 1
+            }
 
-            let chunk = try await source.read(at: ext.offset + skip, count: toReadFromExt)
-            let actual = min(toReadFromExt, chunk.count)
+            let chunk = try await source.read(at: start, count: Int(length))
+            let actual = min(Int(length), chunk.count)
             if actual > 0 {
                 chunk.withUnsafeBytes { src in
                     if let dst = combined.baseAddress?.advanced(by: pos),
@@ -71,9 +82,8 @@ public struct FileContentReader: Sendable {
                 }
             }
             chunk.wipe()
-            pos += actual
-            if pos >= count { break }
+            pos += Int(length)
         }
-        return SecureData(owning: combined)
+        return result
     }
 }

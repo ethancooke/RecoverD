@@ -8,6 +8,7 @@ struct ResultBrowserView: View {
     @State private var listing = FileListing()
     @State private var displayed: [RecoverableFile] = []
     @State private var displayedListing: FileListing?
+    @State private var uncertainCount = 0
     @State private var updating = false
     @State private var revision = 0
     @State private var export: ExportSelection?
@@ -51,6 +52,14 @@ struct ResultBrowserView: View {
                     if displayed.isEmpty {
                         if updating {
                             ProgressView()
+                        } else if listing.quality == .recommended && uncertainCount > 0 {
+                            ContentUnavailableView {
+                                Label("Only uncertain matches found", systemImage: "questionmark.folder")
+                            } description: {
+                                Text("These may be embedded files or have unreliable boundaries. Preview them before recovering.")
+                            } actions: {
+                                Button("Show Uncertain Matches") { listing.quality = .uncertain }
+                            }
                         } else {
                             ContentUnavailableView {
                                 Label("No matching files", systemImage: "magnifyingglass")
@@ -96,12 +105,13 @@ struct ResultBrowserView: View {
             repeat {
                 let snapshot = files
                 count = snapshot.count
-                let matches = try await request.results(in: snapshot)
+                let filtered = try await request.filtered(in: snapshot)
                 try Task.checkCancellation()
                 if request != displayedListing {
                     displayedListing = request
                 }
-                displayed = matches
+                uncertainCount = filtered.uncertain
+                displayed = filtered.matches
             } while count != files.count
         } catch is CancellationError {
             return
@@ -114,6 +124,7 @@ struct ResultBrowserView: View {
         listing.search = ""
         listing.types = []
         listing.hideLive = false
+        listing.quality = .recommended
     }
 
     private func binding(for id: FileID) -> Binding<Bool> {
@@ -152,6 +163,13 @@ struct ResultBrowserView: View {
         VStack(spacing: 12) {
             HStack(spacing: 14) {
                 FileSearchField(text: $listing.search)
+                Picker("Quality", selection: $listing.quality) {
+                    ForEach(RecoveryQualityFilter.allCases, id: \.self) { quality in
+                        Text(quality == .uncertain ? "Uncertain (\(uncertainCount))" : quality.rawValue).tag(quality)
+                    }
+                }
+                .fixedSize()
+                .help("High confidence and partial results are shown by default. Choose All matches to include uncertain files.")
                 Picker("Sort", selection: $listing.sort) {
                     ForEach(FileSortKey.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
@@ -179,7 +197,15 @@ struct ResultBrowserView: View {
                 if updating && displayedListing != listing {
                     ProgressView().controlSize(.small)
                 }
-                Text(displayed.count == 1 ? "1 match" : "\(displayed.count) matches").monospacedDigit()
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(displayed.count == 1 ? "1 match" : "\(displayed.count) matches").monospacedDigit()
+                    if listing.quality == .recommended && uncertainCount > 0 {
+                        Button("Show \(uncertainCount) uncertain") { listing.quality = .all }
+                            .font(.caption)
+                            .buttonStyle(.link)
+                            .help("Include uncertain matches without rescanning")
+                    }
+                }
                 Button("Select All Matches") { selection.formUnion(displayed.lazy.map(\.id)) }
                     .disabled(displayed.isEmpty || listing != displayedListing)
                 if !selection.isEmpty {
@@ -245,7 +271,7 @@ private struct ResultRow: View {
     let file: RecoverableFile
     let session: RecoverySessionViewModel
     @Binding var selected: Bool
-    @State private var thumbnail: NSImage?
+    @State private var thumbnail: CGImage?
 
     var body: some View {
         HStack(spacing: 14) {
@@ -259,11 +285,7 @@ private struct ResultRow: View {
                         .lineLimit(1).truncationMode(.middle)
                     HStack(spacing: 8) {
                         Text(file.signatureMatch ?? file.fileType.displayName)
-                        if file.isLowConfidence {
-                            Label("May be incomplete", systemImage: "exclamationmark.triangle")
-                                .labelStyle(.titleAndIcon)
-                                .foregroundStyle(.orange)
-                        }
+                        QualityLabel(quality: file.recoveryQuality)
                     }
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -304,17 +326,34 @@ private struct ResultRow: View {
     private var thumbnailView: some View {
         ZStack {
             if let thumbnail {
-                Image(nsImage: thumbnail).resizable().scaledToFill()
+                Image(decorative: thumbnail, scale: 1).resizable().scaledToFill()
             } else {
                 RoundedRectangle(cornerRadius: 7).fill(.quaternary)
                 Image(systemName: file.fileType.sfSymbolName).foregroundStyle(.secondary).font(.title3)
             }
         }
-        .frame(width: 40, height: 40)
+        .frame(width: 56, height: 42)
         .clipShape(RoundedRectangle(cornerRadius: 7))
-        .task(id: session.isScanning) {
-            guard !session.isScanning else { return }
-            thumbnail = await session.thumbnail(for: file)
+        .overlay(alignment: .bottomTrailing) {
+            if file.fileType == .video, thumbnail != nil {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 8))
+                    .foregroundStyle(.white)
+                    .padding(4)
+                    .background(.black.opacity(0.6), in: Circle())
+                    .padding(3)
+            }
+        }
+        .accessibilityHidden(true)
+        .task(id: file.id) {
+            guard file.fileType == .image || file.fileType == .video else { return }
+            thumbnail = session.cachedThumbnail(for: file)
+            guard thumbnail == nil else { return }
+            try? await Task.sleep(for: .milliseconds(30))
+            guard !Task.isCancelled else { return }
+            let loaded = await session.thumbnail(for: file)
+            guard !Task.isCancelled else { return }
+            thumbnail = loaded
         }
         .onDisappear { thumbnail = nil }
     }
@@ -329,5 +368,30 @@ private struct ResultRow: View {
         }
         .labelStyle(.titleAndIcon)
         .font(.callout)
+    }
+}
+
+struct QualityLabel: View {
+    let quality: RecoveryQuality
+
+    var body: some View {
+        Group {
+            switch quality {
+            case .high:
+                Label(quality.rawValue, systemImage: "checkmark.circle")
+                    .foregroundStyle(.green)
+                    .help("File structure or filesystem metadata provides a reliable size and location. Contents may still be damaged.")
+            case .partial:
+                Label(quality.rawValue, systemImage: "circle.lefthalf.filled")
+                    .foregroundStyle(.orange)
+                    .help("Some data or file information survived. The whole file may not be recoverable.")
+            case .uncertain:
+                Label(quality.rawValue, systemImage: "questionmark.diamond")
+                    .foregroundStyle(.secondary)
+                    .help("This may be part of another file or include unrelated data. Check the preview before recovering.")
+            }
+        }
+        .labelStyle(.titleAndIcon)
+        .fixedSize()
     }
 }

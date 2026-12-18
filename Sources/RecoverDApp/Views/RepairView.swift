@@ -81,7 +81,7 @@ struct RepairView: View {
             Text("Repair \(file.displayName)")
                 .font(.headline)
                 .lineLimit(1)
-            Text("The video index is missing. Choose a playable clip from the same camera with the same resolution and frame rate to try rebuilding it.")
+            Text("The video index is missing or incomplete. Choose a playable H.264 clip from the same camera with the same resolution and frame rate.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -124,7 +124,7 @@ struct RepairView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(!hasReference)
-            .help("Scan the broken clip's media data, rebuild its index, and produce a playable copy in memory")
+            .help("Scan the broken clip's media data, rebuild its index, and prepare a copy in memory")
         }
     }
 
@@ -209,15 +209,20 @@ struct RepairView: View {
                 .font(.caption)
             }
 
-            Label {
-                Text(report.codecParametersMatch
-                     ? "Codec parameters match the reference"
-                     : "Reference codec parameters differ (SPS mismatch) — output may show artifacts")
-            } icon: {
-                Image(systemName: report.codecParametersMatch ? "checkmark.seal" : "exclamationmark.triangle")
-                    .foregroundStyle(report.codecParametersMatch ? Color.green : Color.orange)
+            if !report.codecParametersVerified {
+                Label("Codec parameters could not be compared. Playback is unverified.", systemImage: "info.circle")
+                    .font(.caption)
+            } else {
+                Label {
+                    Text(report.codecParametersMatch
+                         ? "Codec parameters match the reference"
+                         : "Reference codec parameters differ (SPS mismatch) — output may show artifacts")
+                } icon: {
+                    Image(systemName: report.codecParametersMatch ? "checkmark.seal" : "exclamationmark.triangle")
+                        .foregroundStyle(report.codecParametersMatch ? Color.green : Color.orange)
+                }
+                .font(.caption)
             }
-            .font(.caption)
 
             Label {
                 Text("Recovered \(ByteCountFormatter.string(fromByteCount: report.mediaBytesRecovered, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: report.mediaBytesScanned, countStyle: .file)) media data")

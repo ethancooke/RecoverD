@@ -235,6 +235,10 @@ struct MP4RepairTests {
         // With the resync path, the audio regions are skipped and ALL video survives; the
         // trailing audio chunk (no video after it) is an honest early stop.
         #expect(report.videoFrames == clip.videoFrameCount)
+        #expect(report.mediaBytesRecovered == clip.videoSamples.reduce(Int64(0)) { $0 + $1.size })
+        let media = try #require(outputBoxes(data.withUnsafeBytes { Array($0) }).first { $0.type == "mdat" })
+        let expected = clip.videoSamples.flatMap { clip.payload[Int($0.offset)..<Int($0.offset + $0.size)] }
+        #expect(media.raw.dropFirst(8).elementsEqual(expected))
         #expect(!report.audioRecovered)
         #expect(!report.scanCompletedFully)
         #expect(report.notes.contains { $0.contains("skipped") })
@@ -396,5 +400,35 @@ final class ProgressRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return items.contains { $0.phase == phase }
+    }
+}
+
+extension MP4RepairTests {
+    @Test func repairsShortPrefixWithTrackAndMovieTimescales() async throws {
+        let clip = MP4TestClip(groups: 1)
+        let end = MP4TestClip.ftyp.count + 8 + Int(clip.videoSamples[5].offset)
+        let broken = Array(clip.brokenFile().prefix(end))
+        let reference = clip.referenceFile(includeAudio: false)
+        let (data, report) = try await MP4Repairer().repair(
+            broken: .init(offset: 0, size: Int64(end)), brokenReader: InMemoryBlockReader(broken),
+            reference: .init(offset: 0, size: Int64(reference.count)), referenceReader: InMemoryBlockReader(reference)
+        )
+        defer { data.wipe() }
+        #expect(report.videoFrames == 5)
+        let boxes = outputBoxes(data.withUnsafeBytes { Array($0) })
+        let moov = try #require(child("moov", boxes))
+        let trak = try #require(traks(in: moov).first)
+        let trackHeader = try #require(child("tkhd", MP4MemBoxes.children(of: trak)))
+        let media = try #require(child("mdia", MP4MemBoxes.children(of: trak)))
+        let mediaHeader = try #require(child("mdhd", MP4MemBoxes.children(of: media)))
+        #expect(u32(trackHeader, 28) == 167)
+        #expect(u32(mediaHeader, 24) == 500)
+    }
+
+    @Test func largeMediaSizeIncludesExtendedHeader() {
+        let length: Int64 = 4_294_967_296
+        let header = MP4Leaf.mdatHeader(payloadLength: length)
+        #expect(header.count == 16)
+        #expect(MP4Endian.u64BE(header, 8) == length + 16)
     }
 }

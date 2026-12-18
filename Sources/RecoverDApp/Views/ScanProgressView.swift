@@ -41,7 +41,7 @@ struct ScanProgressView: View {
                             Text(session.sourceName).lineLimit(1).truncationMode(.middle)
                             Text(session.scanMode == .quick ? "· Quick Scan" : "· Deep Scan").fixedSize()
                             if let count = session.result?.count {
-                                Text(count == 1 ? "· 1 file" : "· \(count) files").fixedSize()
+                                Text(count == 1 ? "· 1 candidate" : "· \(count) candidates").fixedSize()
                             }
                         }
                         .foregroundStyle(.secondary)

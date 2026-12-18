@@ -206,8 +206,8 @@ struct EXFATParserHermeticTests {
                                  dataLength: UInt64, deleted: Bool, fatTimestamp: UInt32) {
         let nameUnits = Array(name.utf16)
         let fileEntryType: UInt8 = deleted ? 0x05 : 0x85
-        let streamEntryType: UInt8 = deleted ? 0x06 : 0x86
-        let nameEntryType: UInt8 = deleted ? 0x01 : 0x81
+        let streamEntryType: UInt8 = deleted ? 0x40 : 0xC0
+        let nameEntryType: UInt8 = deleted ? 0x41 : 0xC1
 
         // File entry
         var file = [UInt8](repeating: 0, count: 32)
@@ -262,5 +262,37 @@ struct EXFATParserHermeticTests {
 
     private func writeU64LE(_ b: inout [UInt8], _ off: Int, _ v: UInt64) {
         for i in 0..<8 { b[off + i] = UInt8((v >> (8 * i)) & 0xFF) }
+    }
+}
+
+extension EXFATParserHermeticTests {
+    @Test func truncatedVolumeKeepsReadablePrefix() async throws {
+        let bytes = Array(makeExFATImage().prefix(2053))
+        let reader = InMemoryBlockReader(bytes)
+        let files = try await EXFATParser(reader: reader, deviceID: DeviceID("cut")).parse()
+        let file = try #require(files.first { $0.displayName == "hello.txt" })
+        #expect(file.isLowConfidence)
+        #expect(file.size == 5)
+        #expect(file.extents == [ByteRange(offset: 2048, length: 5)])
+        let prefix = try await FileContentReader(file: file, source: reader).readAll()
+        defer { prefix.wipe() }
+        #expect(prefix.withUnsafeBytes { $0.elementsEqual("Hello".utf8) })
+    }
+
+    @Test func contiguousDirectoryFindsEntriesBeyondFirstCluster() async throws {
+        var bytes = makeExFATImage()
+        let primary = 1536 + 64
+        bytes[primary + 4] = 0x10
+        let stream = primary + 32
+        bytes[stream + 1] = 3
+        writeU32LE(&bytes, stream + 20, 7)
+        writeU64LE(&bytes, stream + 8, 1024)
+        writeU64LE(&bytes, stream + 24, 1024)
+        for pos in stride(from: 4096, to: 4608, by: 32) { bytes[pos] = 0x01 }
+        var entry = 4608
+        appendFileEntry(at: &entry, into: &bytes, name: "photo.jpg", firstCluster: 9,
+                        dataLength: 12, deleted: true, fatTimestamp: makeFATTimestamp())
+        let files = try await EXFATParser(reader: InMemoryBlockReader(bytes), deviceID: DeviceID("dir")).parse()
+        #expect(files.contains { $0.displayName == "hello.txt/photo.jpg" && $0.size == 12 })
     }
 }

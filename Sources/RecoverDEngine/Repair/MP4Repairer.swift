@@ -34,6 +34,7 @@ public struct MP4RepairReport: Sendable, Hashable {
     public var audioFrames: Int
     public var audioDurationSeconds: Double
     public var audioRecovered: Bool
+    public var codecParametersVerified = false
     public var codecParametersMatch: Bool
     public var mediaBytesRecovered: Int64
     public var mediaBytesScanned: Int64
@@ -98,7 +99,9 @@ public struct MP4Repairer: Sendable {
     ) async throws -> (data: SecureData, report: MP4RepairReport) {
         progress?(MP4RepairProgress(phase: .analyzing, fraction: 0))
 
-        let brokenRegion = broken.offset..<min(broken.offset + broken.size, await brokenReader.totalSize)
+        let brokenTotal = await brokenReader.totalSize
+        guard broken.offset >= 0, broken.offset < brokenTotal, broken.size > 0 else { throw MP4RepairError.notAnMP4 }
+        let brokenRegion = broken.offset..<(broken.offset + min(broken.size, brokenTotal - broken.offset))
         guard brokenRegion.count > 16 else { throw MP4RepairError.notAnMP4 }
 
         let brokenBoxes = try await MP4BoxWalk.topLevelBoxes(
@@ -115,7 +118,9 @@ public struct MP4Repairer: Sendable {
             ftypBytes = chunk.withUnsafeBytes { Array($0) }
         }
 
-        let referenceRegion = reference.offset..<min(reference.offset + reference.size, await referenceReader.totalSize)
+        let referenceTotal = await referenceReader.totalSize
+        guard reference.offset >= 0, reference.offset < referenceTotal, reference.size > 0 else { throw MP4RepairError.notAnMP4 }
+        let referenceRegion = reference.offset..<(reference.offset + min(reference.size, referenceTotal - reference.offset))
         guard referenceRegion.count > 16 else { throw MP4RepairError.notAnMP4 }
         let referenceBoxes = try await MP4BoxWalk.topLevelBoxes(
             from: referenceRegion.lowerBound, to: referenceRegion.upperBound, reader: referenceReader
@@ -153,35 +158,45 @@ public struct MP4Repairer: Sendable {
             throw MP4RepairError.notEnoughFrames(found: scan.video.count)
         }
 
+        var verified = false
         let spsMatch: Bool
         if let refSPS = videoModel.firstSPS,
            let brokenSPS = await firstInBandSPS(scan: scan, reader: brokenReader, mdat: mdat) {
+            verified = true
             spsMatch = (brokenSPS == refSPS)
         } else {
-            spsMatch = true
+            spsMatch = false
         }
 
         progress?(MP4RepairProgress(phase: .building, fraction: 0))
+        let packed = try scan.packedSamples()
         let outputHeadLength = Int64((ftypBytes ?? MP4Leaf.defaultFTYP()).count)
-            + Int64(MP4Leaf.mdatHeader(payloadLength: scan.lastSampleEnd).count)
+            + Int64(MP4Leaf.mdatHeader(payloadLength: packed.length).count)
         let moov = try MP4Rebuilder.rebuildMoov(
             referenceMoov: moovBytes,
             reference: referenceModel,
-            videoSamples: scan.video,
-            audioChunks: scan.audio,
+            videoSamples: packed.video,
+            audioChunks: packed.audio,
             outputPayloadStart: outputHeadLength
         )
 
         let output = try await MP4Rebuilder.assembleOutput(
             ftyp: ftypBytes,
             payloadStart: mdat.payloadStart,
-            payloadLength: scan.lastSampleEnd,
+            payloadLength: packed.length,
+            ranges: packed.ranges,
             reader: brokenReader,
             moov: moov,
             progress: { progress?(MP4RepairProgress(phase: .building, fraction: $0)) }
         )
 
         var notes: [String] = []
+        if scan.video.count < 10 {
+            notes.append("Only a short video fragment survived. Playback is uncertain.")
+        }
+        if brokenBoxes.filter({ $0.type == "mdat" }).count > 1 {
+            notes.append("This copy uses only the first media data box.")
+        }
         if scan.skippedRegions > 0 {
             notes.append("\(scan.skippedRegions) region(s) of the media data could not be interpreted and were skipped.")
         }
@@ -193,7 +208,7 @@ public struct MP4Repairer: Sendable {
         } else if !scan.audio.isEmpty {
             notes.append("Audio was matched by locating frame boundaries heuristically; a few audio frames may be distorted.")
         }
-        if !spsMatch {
+        if verified && !spsMatch {
             notes.append("The reference clip's H.264 parameters differ from this file (SPS mismatch). If it plays with artifacts, record a new reference clip with the same camera and settings.")
         }
 
@@ -206,7 +221,7 @@ public struct MP4Repairer: Sendable {
             audioDuration = 0
         }
 
-        let report = MP4RepairReport(
+        var report = MP4RepairReport(
             videoFrames: scan.video.count,
             videoKeyframes: scan.video.filter(\.keyframe).count,
             videoDurationSeconds: Double(scan.video.count * videoModel.sampleDelta) / Double(videoModel.timescale),
@@ -214,12 +229,13 @@ public struct MP4Repairer: Sendable {
             audioDurationSeconds: audioDuration,
             audioRecovered: !scan.audio.isEmpty,
             codecParametersMatch: spsMatch,
-            mediaBytesRecovered: scan.lastSampleEnd,
+            mediaBytesRecovered: packed.length,
             mediaBytesScanned: scan.payloadLength,
-            scanCompletedFully: !scan.stalled,
+            scanCompletedFully: !scan.stalled && packed.length == scan.payloadLength,
             notes: notes
         )
 
+        report.codecParametersVerified = verified
         return (output, report)
     }
 
@@ -234,7 +250,7 @@ public struct MP4Repairer: Sendable {
         let bytes = chunk.withUnsafeBytes { Array($0) }
         var pos = 0
         while pos + 6 <= bytes.count {
-            guard let len = MP4Endian.u32BE(bytes, pos), len >= 4 else { return nil }
+            guard let len = MP4Endian.u32BE(bytes, pos), len >= 2 else { return nil }
             let b0 = bytes[pos + 4]
             let nalType = b0 & 0x1F
             if nalType == 7, pos + 4 + Int(len) <= bytes.count {

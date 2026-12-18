@@ -104,6 +104,13 @@ public enum JPEGSegmentWalker {
     public static func walkEnd(
         start: Int64, limit: Int64, reader: any RawBlockReader
     ) async throws -> Int64? {
+        let result = try await inspect(start: start, limit: limit, reader: reader)
+        return result?.complete == true ? result?.end : nil
+    }
+
+    public static func inspect(
+        start: Int64, limit: Int64, reader: any RawBlockReader
+    ) async throws -> (end: Int64, complete: Bool)? {
         // Validate the public API's arithmetic before adding to `start`. ScanEngine supplies
         // non-negative in-device offsets, but rejecting hostile direct callers keeps overflow
         // from becoming a process trap.
@@ -111,13 +118,21 @@ public enum JPEGSegmentWalker {
         var pos = start + 2                       // past the opening SOI
         var inScan = false                        // between SOS entropy and the next real marker
         var picturesWalked = 1                    // global cap survives hostile re-declarations
+        var scanStart: Int64?
+        var hasFrame = false
+        var previousEnd: Int64?
+        func partial(_ end: Int64) -> (Int64, Bool)? {
+            if let previousEnd { return (previousEnd, true) }
+            guard let scanStart, end > scanStart else { return nil }
+            return (end, false)
+        }
         var remainingMPFPictures = 0              // validated primary MP Index count
 
         while pos < limit {
             try Task.checkCancellation()
             let remaining = limit - pos
             let toRead = Int(min(Int64(window), remaining))
-            guard toRead >= 2 else { return nil }
+            guard toRead >= 2 else { return inScan ? partial(limit) : nil }
             let block = try await reader.read(at: pos, count: toRead)
             let n = block.count
             // Internal readers never return more than requested. Enforce that contract here
@@ -129,6 +144,7 @@ public enum JPEGSegmentWalker {
             var jumpAbs: Int64?                   // segment crossed the window — re-read there
             var consumed: Int64 = 0               // bytes consumed linearly (scan mode / straddle)
             var failed = false
+            var truncatedAt: Int64?
 
             block.withUnsafeBytes { buf in
                 var i = 0
@@ -144,7 +160,10 @@ public enum JPEGSegmentWalker {
                         switch b1 {
                         case 0x00, 0xD0...0xD7: i += 2
                         case 0xFF: i += 1
-                        default: inScan = false      // a real marker ends the scan
+                        case 0xD8, 0x01...0xBF:
+                            truncatedAt = pos + Int64(i)
+                            return
+                        default: inScan = false
                         }
                         continue
                     }
@@ -166,8 +185,9 @@ public enum JPEGSegmentWalker {
                     switch code {
                     case 0x01, 0xD0...0xD7:          // standalone markers (TEM, RST)
                         i += 2
-                    case 0xD8:                       // SOI: a further MPF picture begins
-                        i += 2
+                    case 0xD8:
+                        truncatedAt = pos + Int64(i)
+                        return
                     case 0xD9:                       // EOI: done (MPF peek happens below)
                         doneAbs = pos + Int64(i) + 2
                     case 0xDA:                       // SOS: length, then undeclared entropy data
@@ -176,6 +196,7 @@ public enum JPEGSegmentWalker {
                         guard len >= 2 else { failed = true; return }
                         let after = Int64(i) + 2 + Int64(len)
                         guard after <= remaining else { failed = true; return }
+                        if hasFrame && len >= 6 { scanStart = pos + after }
                         if after <= Int64(buf.count) {
                             i = Int(after); inScan = true
                         } else {
@@ -189,6 +210,7 @@ public enum JPEGSegmentWalker {
                         guard len >= 2 else { failed = true; return }
                         let after = Int64(i) + 2 + Int64(len)
                         guard after <= remaining else { failed = true; return }
+                        if [0xC0, 0xC1, 0xC2, 0xC3].contains(code), len >= 11 { hasFrame = true }
                         // MPF declaration: re-read a straddling APP2 from its marker so the MP
                         // Index IFD can be validated. A bare "MPF\0" prefix is not sufficient.
                         if code == 0xE2, len >= 6 {
@@ -214,10 +236,11 @@ public enum JPEGSegmentWalker {
                     if doneAbs != nil { return }
                 }
                 // Keep the final byte so a marker straddling the window edge is re-examined.
-                consumed = Int64(buf.count - 1)
+                consumed = Int64(i)
             }
             block.wipe()
 
+            if let truncatedAt { return partial(truncatedAt) }
             if failed { return nil }
             if let done = doneAbs {
                 // Multi-picture (MPF): a validated MP Index licenses its declared number of
@@ -230,6 +253,9 @@ public enum JPEGSegmentWalker {
                     }
                     peek.wipe()
                     if continues {
+                        previousEnd = done
+                        scanStart = nil
+                        hasFrame = false
                         pos = done + 2
                         inScan = false
                         remainingMPFPictures -= 1
@@ -237,7 +263,7 @@ public enum JPEGSegmentWalker {
                         continue
                     }
                 }
-                return done
+                return (done, true)
             }
             if let jump = jumpAbs {
                 // A truncated marker header at the current position used to set jump == pos and
@@ -249,6 +275,6 @@ public enum JPEGSegmentWalker {
             guard consumed > 0, consumed <= limit - pos else { return nil }
             pos += consumed
         }
-        return nil
+        return inScan ? partial(pos) : nil
     }
 }
